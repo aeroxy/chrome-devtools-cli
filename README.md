@@ -175,20 +175,21 @@ On macOS or Linux, use the same endpoint in the following shell:
 
 ```sh
 chrome-devtools list-pages --json
-# Set TARGET_ID to the ID of the page you want to keep.
-chrome-devtools --target "$TARGET_ID" evaluate 'document.title'
+# Set TARGET to the target field for the page you want to keep.
+chrome-devtools --target "$TARGET" evaluate 'document.title'
 
 chrome-devtools kill-daemon --force       # intentional reconnect
-chrome-devtools list-pages
-chrome-devtools --target "$TARGET_ID" evaluate 'document.title'
+chrome-devtools list-pages --json
+chrome-devtools --target "$TARGET" evaluate 'document.title'
 ```
 
 The first command after `kill-daemon` starts a new daemon. If the
 provider is still running the same Chrome session, the existing target
-ID can still be used. Check the page title before
+name can still be used. Check the page title before
 continuing. If the provider restarted Chrome, list pages and select
-the desired target again. Manage browser pause, resume and retention
-through the provider.
+the desired target again. If two friendly names collide, use the current
+index from `list-pages --json` with `--page` and verify the URL and title.
+Manage browser pause, resume and retention through the provider.
 
 This flow was tested with Chrome DevTools CLI 2.5.0 against an
 independently running Chrome on [Cloudbrowser](https://cloudbrowser.tv/docs/connections).
