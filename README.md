@@ -161,6 +161,35 @@ chrome-devtools --target steep-lynx execute-3p-tool add '{"a": 1, "b": 2}'
 - **The playground is public.** Every page you open passes through Cloudflare, so open only public URLs, and don't sign in to anything there.
 - The connection is made directly; `HTTP(S)_PROXY` is not used.
 
+### Reconnect to an externally managed Chrome
+
+For a browser that the provider keeps running independently, set
+`CHROME_WS_ENDPOINT` to its complete browser-level WSS URL through your
+secret manager or environment. Pass the query string intact and keep the
+endpoint out of prompts, shell history and logs.
+
+On macOS or Linux, use the same endpoint in the following shell:
+
+```sh
+chrome-devtools list-pages
+# Set TAB to the friendly name for the page you want to keep.
+chrome-devtools --target "$TAB" evaluate 'document.title'
+
+chrome-devtools kill-daemon               # confirm the scoped shutdown
+chrome-devtools list-pages
+chrome-devtools --target "$TAB" evaluate 'document.title'
+```
+
+The first command after `kill-daemon` starts a new daemon. If the
+provider is still running the same Chrome session, the existing target
+and its friendly name can still be used. Check the page title before
+continuing. If the provider restarted Chrome, list pages and select
+the desired target again. Manage browser pause, resume and retention
+through the provider.
+
+This flow was tested with Chrome DevTools CLI 2.5.0 against an
+independently running Chrome on [Cloudbrowser](https://cloudbrowser.tv/docs/connections).
+
 ## Page targeting
 
 Every page-level command outputs a friendly target name like `[target:red-snake]`. This is a deterministic word-pair derived from Chrome's internal target ID — same page always gets the same name.
