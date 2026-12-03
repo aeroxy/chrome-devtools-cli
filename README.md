@@ -166,23 +166,26 @@ chrome-devtools --target steep-lynx execute-3p-tool add '{"a": 1, "b": 2}'
 For a browser that the provider keeps running independently, set
 `CHROME_WS_ENDPOINT` to its complete browser-level WSS URL through your
 secret manager or environment. Pass the query string intact and keep the
-endpoint out of prompts, shell history and logs.
+endpoint out of prompts, shell history and logs. The daemon records the
+resolved endpoint in its private `0600` info file so `list-daemons` can
+show the connection. Treat that file as sensitive and stop the daemon
+when the connection is no longer needed.
 
 On macOS or Linux, use the same endpoint in the following shell:
 
 ```sh
-chrome-devtools list-pages
-# Set TAB to the friendly name for the page you want to keep.
-chrome-devtools --target "$TAB" evaluate 'document.title'
+chrome-devtools list-pages --json
+# Set TARGET_ID to the ID of the page you want to keep.
+chrome-devtools --target "$TARGET_ID" evaluate 'document.title'
 
-chrome-devtools kill-daemon               # confirm the scoped shutdown
+chrome-devtools kill-daemon --force       # intentional reconnect
 chrome-devtools list-pages
-chrome-devtools --target "$TAB" evaluate 'document.title'
+chrome-devtools --target "$TARGET_ID" evaluate 'document.title'
 ```
 
 The first command after `kill-daemon` starts a new daemon. If the
 provider is still running the same Chrome session, the existing target
-and its friendly name can still be used. Check the page title before
+ID can still be used. Check the page title before
 continuing. If the provider restarted Chrome, list pages and select
 the desired target again. Manage browser pause, resume and retention
 through the provider.
