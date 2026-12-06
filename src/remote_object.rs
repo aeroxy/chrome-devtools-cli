@@ -4,9 +4,8 @@
 //! object handles may be gone, so objects are described from the `preview`
 //! Chrome attaches to each argument rather than by asking the page again. The
 //! layout follows the DevTools console (`{id: 3}`, `(3) [1, 2, 3]`,
-//! `Map(1) {'a' => 1}`), simplified from devtools-frontend's
-//! RemoteObjectPreviewFormatter: no gap markers in sparse arrays and no nested
-//! previews.
+//! `Map(1) {'a' => 1}`), simplified: no gap markers in sparse arrays and no
+//! nested previews.
 
 use serde_json::Value;
 

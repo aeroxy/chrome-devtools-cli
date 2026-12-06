@@ -190,12 +190,9 @@ async fn take_heapsnapshot_within(
 // ---------------------------------------------------------------------------
 // Offline analysis of .heapsnapshot files
 //
-// Class grouping, DOM state and shallow sizes are ported from devtools-frontend's
-// HeapSnapshot.ts (`calculateObjectNames`, `propagateDOMState`,
-// `calculateShallowSizes`, `inferInterfaceDefinitions` /
-// `applyInterfaceDefinitions`, `buildAggregates`, `calculateDiffForClass`), so
-// the rows, counts and sizes match what the DevTools Memory panel reports for
-// the same files.
+// Class grouping, DOM state and shallow sizes follow the DevTools Memory
+// panel's rules, so the rows, counts and sizes match what it reports for the
+// same files.
 // ---------------------------------------------------------------------------
 
 /// DevTools' `DOMLinkState`: the values V8 writes to the `detachedness` field.
@@ -1196,7 +1193,8 @@ struct InterfaceDefinition {
     properties: Vec<String>,
 }
 
-// Limits from HeapSnapshot.ts.
+// Limits on when a set of property names is common enough to name plain
+// objects after it, set to give the same names as the DevTools Memory panel.
 const MIN_INTERFACE_PROPERTY_COUNT: usize = 1;
 const MAX_INTERFACE_NAME_LENGTH: usize = 120;
 const MIN_OBJECT_COUNT_PER_INTERFACE: f64 = 2.0;
