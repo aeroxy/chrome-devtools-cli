@@ -700,6 +700,24 @@ async fn profile_cookies_named(
     Ok(named_in(&r["cookies"], name))
 }
 
+/// A `cookies` command that reads back exactly these cookies' domains and
+/// paths. A bare `cookies --name` reads the page's URL, which after a
+/// `--domain` delete may be none of them. https reaches Secure cookies and
+/// the rest alike.
+fn recheck_command(name: &str, cookies: &[Value]) -> String {
+    let mut urls: Vec<String> = cookies
+        .iter()
+        .map(|c| {
+            let host = c["domain"].as_str().unwrap_or("").trim_start_matches('.');
+            let path = c["path"].as_str().unwrap_or("/");
+            format!("--url https://{host}{path}")
+        })
+        .collect();
+    urls.sort();
+    urls.dedup();
+    format!("`cookies --name {name:?} {}`", urls.join(" "))
+}
+
 /// Where cookies of the name a delete missed do exist. A common name (`sid`)
 /// can be set by many sites, so the list stops at a few.
 fn same_name_hint(named: &[Value]) -> String {
@@ -767,10 +785,10 @@ pub async fn delete_cookies(
             // after the loop confirms them, and it never ran.
             let mut msg = format!(
                 "Chrome acknowledged deleting {done} of {} cookies, then the delete of {} \
-                 failed; none of them was checked, so `cookies --name {name:?}` shows what \
-                 is left",
+                 failed; none of them was checked, so {} shows what is left",
                 matching.len(),
-                describe(c)
+                describe(c),
+                recheck_command(name, &matching[..=done])
             );
             for acked in &matching[..done] {
                 write!(msg, "\n  acknowledged: {}", describe(acked)).unwrap();
@@ -781,11 +799,16 @@ pub async fn delete_cookies(
     let (left, _) = deletion_candidates(client, session_id, name, &scope, path)
         .await
         .map_err(|e| {
-            e.context(format!(
+            let mut msg = format!(
                 "Chrome acknowledged deleting {} cookies, but the check that they are gone \
-                 failed; `cookies --name {name:?}` shows what is left",
-                matching.len()
-            ))
+                 failed, so {} shows what is left",
+                matching.len(),
+                recheck_command(name, &matching)
+            );
+            for acked in &matching {
+                write!(msg, "\n  acknowledged: {}", describe(acked)).unwrap();
+            }
+            e.context(msg)
         })?;
     let (gone, stayed): (Vec<Value>, Vec<Value>) = matching
         .into_iter()
@@ -1014,6 +1037,19 @@ mod tests {
             .1
             .starts_with("it expired at 2027-01-01 00:00 UTC"));
         assert!(collision_warnings(&send).is_empty());
+    }
+
+    /// After a failed delete, the suggested check reads the cookies' own
+    /// domains and paths, not the page's URL.
+    #[test]
+    fn a_failed_delete_suggests_a_check_in_its_own_scope() {
+        let mut deep = stored("sid", ".b.test");
+        deep["path"] = json!("/private");
+        let same_scope = stored("sid", "b.test");
+        assert_eq!(
+            recheck_command("sid", &[deep, same_scope.clone(), same_scope]),
+            "`cookies --name \"sid\" --url https://b.test/ --url https://b.test/private`"
+        );
     }
 
     /// A failed batch names every cookie it got to, so a caller can tell
