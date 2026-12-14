@@ -710,12 +710,19 @@ fn recheck_command(name: &str, cookies: &[Value]) -> String {
         .map(|c| {
             let host = c["domain"].as_str().unwrap_or("").trim_start_matches('.');
             let path = c["path"].as_str().unwrap_or("/");
-            format!("--url https://{host}{path}")
+            format!("--url {}", shell_quote(&format!("https://{host}{path}")))
         })
         .collect();
     urls.sort();
     urls.dedup();
-    format!("`cookies --name {name:?} {}`", urls.join(" "))
+    format!("`cookies --name {} {}`", shell_quote(name), urls.join(" "))
+}
+
+/// `s` as one single-quoted shell word. A site chooses its cookies' names
+/// and paths (`Path=/$(id)` is a valid path), and the recovery command is
+/// meant to be pasted, so nothing in it may reach the shell unquoted.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// Where cookies of the name a delete missed do exist. A common name (`sid`)
@@ -1048,8 +1055,36 @@ mod tests {
         let same_scope = stored("sid", "b.test");
         assert_eq!(
             recheck_command("sid", &[deep, same_scope.clone(), same_scope]),
-            "`cookies --name \"sid\" --url https://b.test/ --url https://b.test/private`"
+            "`cookies --name 'sid' --url 'https://b.test/' --url 'https://b.test/private'`"
         );
+    }
+
+    /// The site picks the name and path, so the command meant for pasting
+    /// keeps every shell character literal.
+    #[test]
+    fn the_recheck_command_quotes_what_the_site_chose() {
+        let mut odd = stored("it's", "b.test");
+        odd["path"] = json!("/$(id)&b`x`");
+        assert_eq!(
+            recheck_command("it's", &[odd]),
+            r"`cookies --name 'it'\''s' --url 'https://b.test/$(id)&b`x`'`"
+        );
+    }
+
+    /// What a POSIX shell makes of the quoted words: the original text.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_reads_the_quoted_words_back_unchanged() {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "printf '%s|' {} {}",
+                shell_quote("it's"),
+                shell_quote("/$(id)&b`x`")
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "it's|/$(id)&b`x`|");
     }
 
     /// A failed batch names every cookie it got to, so a caller can tell
