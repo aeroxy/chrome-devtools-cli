@@ -902,13 +902,16 @@ chrome-devtools --target warm-squid navigate --reload
 chrome-devtools --target warm-squid network --type Document --type Fetch --type XHR --request-headers --response-headers
 
 # Write cookies, HttpOnly ones included. Back up first: set-cookie replaces a
-# cookie with the same name, domain and path, and delete-cookie can't be undone
-chrome-devtools --target warm-squid --json cookies > "$TMPDIR/cookies-backup.json"
+# cookie with the same name, domain and path, and delete-cookie can't be undone.
+# The backup holds every value, so it goes in a directory only you can read
+backup_dir=$(mktemp -d)
+chrome-devtools --target warm-squid --json cookies > "$backup_dir/cookies.json"
 chrome-devtools --target warm-squid set-cookie --name sid --value abc --http-only --secure      # the page's host only
 chrome-devtools --target warm-squid set-cookie --name sid --value abc --domain .example.com    # example.com and its subdomains
 chrome-devtools --target warm-squid set-cookie --name theme --value dark --expires 2027-01-01T00:00:00Z --same-site lax
 chrome-devtools --target warm-squid delete-cookie --name sid                                   # the ones `cookies --name sid` lists
-chrome-devtools --target warm-squid set-cookie --from-json "$TMPDIR/cookies-backup.json"       # restore
+chrome-devtools --target warm-squid set-cookie --from-json "$backup_dir/cookies.json"          # restore
+rm -r "$backup_dir"
 
 # Copy a session to another site: each cookie moves to the new host and keeps its scope
 chrome-devtools --target warm-squid --json cookies | chrome-devtools --target warm-squid set-cookie --from-json - --domain staging.example.com
@@ -916,7 +919,7 @@ chrome-devtools --target warm-squid --json cookies | chrome-devtools --target wa
 
 - **Use `cookies`, `set-cookie` and `delete-cookie`, not `document.cookie`**: page JavaScript can't see or write HttpOnly cookies (the session cookie is usually one), and deleting them from JS fails silently. These commands go over the daemon's approved connection, so the browser asks for no new approval; don't open your own DevTools connection for them.
 - **The leading dot decides the scope**, as `cookies` prints it: `--domain .example.com` covers example.com and its subdomains, `--domain example.com` that host only (unlike `Set-Cookie: Domain=`). Without `--domain`, a cookie is for the page's host only. Every report spells out which hosts a cookie reaches; read it. When `delete-cookie --domain` matches nothing, its note lists the domains that cookie name does have.
-- **A backup holds every value**: keep it in a temp directory, delete it when done, and never commit it.
+- **A backup holds every value**: keep it in a private directory (`mktemp -d`, as above), delete it when done, and never commit it.
 - Cookies belong to the browser profile, not the tab: writing through one tab changes what every tab on that site sends. `--target` picks only the page whose host is the default.
 - `set-cookie` skips an expired cookie with a note, since Chrome would delete it rather than set it. If Chrome refuses a cookie, the command exits non-zero naming it; the others it listed stay set.
 - **Values are credentials.** The default table shows only their lengths. Print them (`--header`, `--json`, `--toon`) only when a tool needs them, and don't echo them back to the user or into files without a reason.

@@ -231,7 +231,7 @@ pub fn parse_expires(s: &str) -> std::result::Result<f64, String> {
         }
     }
     chrono::DateTime::parse_from_rfc3339(s)
-        .map(|t| t.timestamp() as f64)
+        .map(|t| t.timestamp_millis() as f64 / 1000.0)
         .map_err(|_| {
             format!(
                 "'{s}' is neither unix seconds (1798761600) nor an RFC 3339 date with a \
@@ -315,11 +315,13 @@ fn param_from_stored(stored: &Value, retarget: Option<&str>) -> Result<Value> {
             Some((key.to_string(), v.clone()))
         })
         .collect();
-    // A session cookie reports `expires: -1`. Sent back, that is a date in
-    // the past, and Chrome would delete the cookie rather than set it.
+    // Chrome reports a session cookie as `expires: -1` (a negative expiry is
+    // "not set"). Sent back, that is a date in the past, and Chrome would
+    // delete the cookie rather than set it. Any other expiry goes back as it
+    // was, 0 included, so `set_cookies` skips one already past.
     if fields.get("session").and_then(Value::as_bool) != Some(true) {
         if let Some(expires) = fields.get("expires").and_then(Value::as_f64) {
-            if expires > 0.0 {
+            if expires >= 0.0 {
                 param.insert("expires".into(), json!(expires));
             }
         }
@@ -335,17 +337,19 @@ fn param_from_stored(stored: &Value, retarget: Option<&str>) -> Result<Value> {
         // A partitioned cookie is sent only under the site in its key. Left
         // naming the old site, the copy would be set but never sent, and
         // `cookies` on the new site would not list it. Chrome reduces the
-        // host to its site (app.b.test to b.test) itself.
-        if let Some(site) = param
-            .get_mut("partitionKey")
-            .and_then(|k| k.get_mut("topLevelSite"))
-        {
-            let scheme = site
-                .as_str()
+        // host to its site (app.b.test to b.test) itself. A copy is for a
+        // tab on the new site, so the key is a top-level one there: kept,
+        // `hasCrossSiteAncestor: true` would send it only in a frame nested
+        // under a cross-site one.
+        if let Some(key) = param.get_mut("partitionKey").and_then(Value::as_object_mut) {
+            let scheme = key
+                .get("topLevelSite")
+                .and_then(Value::as_str)
                 .and_then(|s| s.split_once("://"))
                 .map_or("https", |(scheme, _)| scheme)
                 .to_string();
-            *site = json!(format!("{scheme}://{host}"));
+            key.insert("topLevelSite".into(), json!(format!("{scheme}://{host}")));
+            key.insert("hasCrossSiteAncestor".into(), json!(false));
         }
     }
     Ok(Value::Object(param))
@@ -368,15 +372,72 @@ fn page_host(url: &str) -> Option<&str> {
 }
 
 /// A cookie is one per name, domain, path and partition: a later one with all
-/// four the same replaces an earlier one.
+/// four the same replaces an earlier one. The partition is its whole key,
+/// `hasCrossSiteAncestor` included, since two cookies differing only there
+/// are kept apart.
 fn cookie_key(c: &Value) -> (String, String, String, String) {
     let field = |k: &str| c[k].as_str().unwrap_or("").to_string();
     let path = c["path"].as_str().unwrap_or("/").to_string();
-    let partition = c["partitionKey"]["topLevelSite"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    let key = &c["partitionKey"];
+    let partition = match key.as_str() {
+        Some(site) => site.to_string(),
+        None if key.is_null() => String::new(),
+        None => format!(
+            "{} {}",
+            key["topLevelSite"].as_str().unwrap_or(""),
+            key["hasCrossSiteAncestor"].as_bool().unwrap_or(false)
+        ),
+    };
     (field("name"), field("domain"), path, partition)
+}
+
+/// Seconds since the epoch, to the millisecond, as `expires` counts them.
+fn now_secs() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+/// Why a cookie can't be set at `now`, if it has expired. Chrome answers
+/// success for an expired cookie and stores nothing, deleting any cookie it
+/// would have replaced.
+fn expired_reason(cookie: &Value, now: f64) -> Option<String> {
+    let expires = cookie["expires"].as_f64().filter(|e| *e <= now)?;
+    let when = chrono::DateTime::from_timestamp(expires as i64, 0).map_or_else(
+        || expires.to_string(),
+        |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+    );
+    Some(format!("it expired at {when}"))
+}
+
+/// Splits off the cookies already expired at `now`, with the reason for each.
+fn split_expired(cookies: Vec<Value>, now: f64) -> (Vec<Value>, Vec<(Value, String)>) {
+    let mut send = Vec::new();
+    let mut skipped = Vec::new();
+    for cookie in cookies {
+        match expired_reason(&cookie, now) {
+            Some(reason) => skipped.push((cookie, reason)),
+            None => send.push(cookie),
+        }
+    }
+    (send, skipped)
+}
+
+/// The outcome of every cookie a batch got to, for its error message.
+fn batch_outcomes(
+    set: &[Value],
+    refused: &[(Value, String)],
+    skipped: &[(Value, String)],
+) -> String {
+    let mut out = String::new();
+    for (c, reason) in refused {
+        write!(out, "\n  refused: {}: {reason}", describe(c)).unwrap();
+    }
+    for c in set {
+        write!(out, "\n  set: {}", describe(c)).unwrap();
+    }
+    for (c, reason) in skipped {
+        write!(out, "\n  skipped: {}: {reason}", describe(c)).unwrap();
+    }
+    out
 }
 
 /// Warnings for cookies that share a key, which `--domain` can cause by
@@ -433,12 +494,12 @@ fn identity(c: &Value) -> Value {
     out
 }
 
-/// Whether an error is Chrome's answer refusing the call, as opposed to the
-/// connection or the page failing, which ends the command.
+/// Whether an error is Chrome refusing this cookie's fields (-32602, invalid
+/// params), as opposed to the session, the page or the connection failing,
+/// which would fail every cookie after it too and so ends the command.
 fn is_refusal(error: &anyhow::Error, method: &str) -> bool {
-    error
-        .to_string()
-        .starts_with(&format!("CDP error in {method}:"))
+    let text = error.to_string();
+    text.starts_with(&format!("CDP error in {method}:")) && text.contains("-32602")
 }
 
 /// Set each cookie with `Network.setCookie`. A cookie without a domain gets
@@ -464,19 +525,15 @@ pub async fn set_cookies(
             c["domain"] = json!(host);
         }
     }
-    let notes = collision_warnings(&cookies);
-    let now = chrono::Utc::now().timestamp() as f64;
     let total = cookies.len();
-    let (mut set, mut skipped, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+    let (cookies, mut skipped) = split_expired(cookies, now_secs());
+    // Only the cookies actually sent can replace one another.
+    let notes = collision_warnings(&cookies);
+    let (mut set, mut refused) = (Vec::new(), Vec::new());
     for cookie in cookies {
-        // Chrome answers success for an expired cookie and stores nothing,
-        // deleting any cookie it would have replaced.
-        if let Some(expires) = cookie["expires"].as_f64().filter(|e| *e <= now) {
-            let when = chrono::DateTime::from_timestamp(expires as i64, 0).map_or_else(
-                || expires.to_string(),
-                |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-            );
-            skipped.push((cookie, format!("it expired at {when}")));
+        // Each write can take a while, so one cookie may expire mid-batch.
+        if let Some(reason) = expired_reason(&cookie, now_secs()) {
+            skipped.push((cookie, reason));
             continue;
         }
         match client
@@ -494,26 +551,33 @@ pub async fn set_cookies(
                     detail.split_whitespace().collect::<Vec<_>>().join(" "),
                 ));
             }
-            Err(e) if set.is_empty() => return Err(e),
+            // Without Chrome's answer, the call may have been applied before
+            // the reply was lost, so the report says this cookie's state is
+            // unknown.
             Err(e) => {
-                let done: Vec<String> = set.iter().map(describe).collect();
+                let state = if e.to_string().starts_with("CDP error in Network.setCookie:") {
+                    "which Chrome answered with an error"
+                } else {
+                    "which may or may not have been set"
+                };
+                // `context` keeps the error's type, so the daemon still sees
+                // a lost connection.
                 return Err(e.context(format!(
-                    "Set {} of {total} cookies before this failed: {}",
+                    "Set {} of {total} cookies, then failed while setting {}, {state}{}",
                     set.len(),
-                    done.join(", ")
+                    describe(&cookie),
+                    batch_outcomes(&set, &refused, &skipped)
                 )));
             }
         }
     }
     if !refused.is_empty() {
-        let mut msg = format!("Set {} of {total} cookies. Chrome refused:", set.len());
-        for (c, reason) in &refused {
-            write!(msg, "\n  {}: {reason}", describe(c)).unwrap();
-        }
-        for c in &set {
-            write!(msg, "\n  set: {}", describe(c)).unwrap();
-        }
-        bail!(msg);
+        bail!(
+            "Set {} of {total} cookies; Chrome refused {}{}",
+            set.len(),
+            refused.len(),
+            batch_outcomes(&set, &refused, &skipped)
+        );
     }
     let mut result = if format.is_text() {
         let mut out = match set.len() {
@@ -553,32 +617,48 @@ pub async fn set_cookies(
     Ok(result)
 }
 
-/// The cookies named `name` that a delete would remove: without a domain,
-/// the ones `cookies` lists for the page's URL; with one, those on exactly
-/// that domain anywhere in the profile. Also returns every cookie of that
-/// name it saw, to point at the right domain when none matched.
+/// Where a delete looks: the cookies `cookies` lists for a page URL, or
+/// those on exactly one domain anywhere in the profile. The URL is read once,
+/// so the check after deleting looks where the delete did even if the page
+/// has navigated since.
+enum DeleteScope<'a> {
+    PageUrl(String),
+    Domain(&'a str),
+}
+
+impl DeleteScope<'_> {
+    fn place(&self) -> String {
+        match self {
+            Self::PageUrl(url) => format!("the page's URL ({url})"),
+            Self::Domain(d) => d.to_string(),
+        }
+    }
+}
+
+/// The cookies named `name` in `scope` (with `path`, if given) that a delete
+/// would remove. Also returns every cookie of that name it saw, to point at
+/// the right domain when none matched.
 async fn deletion_candidates(
     client: &mut CdpClient,
     session_id: &str,
     name: &str,
-    domain: Option<&str>,
+    scope: &DeleteScope<'_>,
     path: Option<&str>,
-) -> Result<(Vec<Value>, Vec<Value>, String)> {
-    let (seen, place) = match domain {
-        None => {
-            let url = client.current_url(session_id).await?;
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let (seen, domain) = match scope {
+        DeleteScope::PageUrl(url) => {
             let r = client
                 .send_to_target(session_id, "Network.getCookies", json!({ "urls": [url] }))
                 .await?;
-            (r["cookies"].clone(), format!("the page's URL ({url})"))
+            (r["cookies"].clone(), None)
         }
         // `getCookies` looks cookies up by URL, which misses those on other
         // paths, so a domain-wide delete lists the profile's cookies instead.
-        Some(d) => {
+        DeleteScope::Domain(d) => {
             let r = client
                 .send_to_target(session_id, "Network.getAllCookies", json!({}))
                 .await?;
-            (r["cookies"].clone(), d.to_string())
+            (r["cookies"].clone(), Some(*d))
         }
     };
     let named: Vec<Value> = seen
@@ -594,7 +674,7 @@ async fn deletion_candidates(
         .filter(|c| path.is_none_or(|p| c["path"] == p))
         .cloned()
         .collect();
-    Ok((matching, named, place))
+    Ok((matching, named))
 }
 
 /// Where cookies of the name a delete missed do exist. A common name (`sid`)
@@ -623,10 +703,13 @@ pub async fn delete_cookies(
     path: Option<&str>,
     format: OutputFormat,
 ) -> Result<CommandResult> {
-    let (matching, named, place) =
-        deletion_candidates(client, session_id, name, domain, path).await?;
+    let scope = match domain {
+        Some(d) => DeleteScope::Domain(d),
+        None => DeleteScope::PageUrl(client.current_url(session_id).await?),
+    };
+    let (matching, named) = deletion_candidates(client, session_id, name, &scope, path).await?;
     if matching.is_empty() {
-        let mut msg = format!("No cookie named {name:?} on {place}");
+        let mut msg = format!("No cookie named {name:?} on {}", scope.place());
         if let Some(p) = path {
             write!(msg, " with path {p}").unwrap();
         }
@@ -642,16 +725,28 @@ pub async fn delete_cookies(
         }
         return Ok(result);
     }
-    for c in &matching {
+    for (done, c) in matching.iter().enumerate() {
         let mut params = json!({ "name": name, "domain": c["domain"], "path": c["path"] });
         if let Some(key) = c.get("partitionKey").filter(|k| !k.is_null()) {
             params["partitionKey"] = key.clone();
         }
-        client
+        if let Err(e) = client
             .send_to_target(session_id, "Network.deleteCookies", params)
-            .await?;
+            .await
+        {
+            let mut msg = format!(
+                "Deleted {done} of {} cookies, then failed while deleting {}, which may or \
+                 may not be gone; `cookies --name {name:?}` shows what is left",
+                matching.len(),
+                describe(c)
+            );
+            for gone in &matching[..done] {
+                write!(msg, "\n  deleted: {}", describe(gone)).unwrap();
+            }
+            return Err(e.context(msg));
+        }
     }
-    let (left, _, _) = deletion_candidates(client, session_id, name, domain, path).await?;
+    let (left, _) = deletion_candidates(client, session_id, name, &scope, path).await?;
     let (gone, stayed): (Vec<Value>, Vec<Value>) = matching
         .into_iter()
         .partition(|c| !left.iter().any(|l| cookie_key(l) == cookie_key(c)));
@@ -800,6 +895,10 @@ mod tests {
             parse_expires("2027-01-01T08:00:00+08:00"),
             Ok(1_798_761_600.0)
         );
+        assert_eq!(
+            parse_expires("2027-01-01T00:00:00.25Z"),
+            Ok(1_798_761_600.25)
+        );
         // No timezone would be a guess hours off; no time, a guess too.
         for bad in [
             "2027-01-01T00:00:00",
@@ -841,6 +940,75 @@ mod tests {
         lasting["expires"] = json!(1_831_829_533.5);
         let params = params_from_json(&lasting.to_string(), None).unwrap();
         assert_eq!(params[0]["expires"], json!(1_831_829_533.5));
+        // Expiry 0 is a date in 1970, not "unset": it stays, so set_cookies
+        // skips the cookie instead of making it a session cookie.
+        lasting["expires"] = json!(0);
+        let params = params_from_json(&lasting.to_string(), None).unwrap();
+        assert_eq!(params[0]["expires"], json!(0.0));
+        let (send, skipped) = split_expired(params, 1_798_761_600.0);
+        assert!(send.is_empty() && skipped.len() == 1);
+        // A negative expiry is how Chrome writes "not set".
+        lasting["expires"] = json!(-1);
+        let params = params_from_json(&lasting.to_string(), None).unwrap();
+        assert!(params[0].get("expires").is_none());
+    }
+
+    /// Expiry is compared to the millisecond, and only the cookies that will
+    /// be sent count towards a collision warning: an expired duplicate never
+    /// reaches Chrome, so it replaces nothing.
+    #[test]
+    fn expired_cookies_are_split_off_before_collisions() {
+        let now = 1_798_761_600.5;
+        let mut fresh = stored("sid", "a.test");
+        fresh["expires"] = json!(now + 0.25);
+        let mut stale = stored("sid", "a.test");
+        stale["expires"] = json!(now - 0.25);
+        let (send, skipped) = split_expired(vec![fresh.clone(), stale], now);
+        assert_eq!(send, vec![fresh]);
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0]
+            .1
+            .starts_with("it expired at 2027-01-01 00:00 UTC"));
+        assert!(collision_warnings(&send).is_empty());
+    }
+
+    /// A failed batch names every cookie it got to, so a caller can tell
+    /// what was written without reading the jar again.
+    #[test]
+    fn a_failed_batch_lists_every_outcome() {
+        let out = batch_outcomes(
+            &[stored("a", "a.test")],
+            &[(stored("b", "a.test"), "Invalid parameters".into())],
+            &[(
+                stored("c", "a.test"),
+                "it expired at 1970-01-01 00:00 UTC".into(),
+            )],
+        );
+        assert_eq!(
+            out,
+            "\n  refused: b on a.test/ (a.test only): Invalid parameters\
+             \n  set: a on a.test/ (a.test only)\
+             \n  skipped: c on a.test/ (a.test only): it expired at 1970-01-01 00:00 UTC"
+        );
+    }
+
+    /// Only Chrome refusing the cookie's fields is a per-cookie refusal; any
+    /// other error would fail every cookie after it, so it ends the command.
+    #[test]
+    fn only_invalid_params_count_as_a_refusal() {
+        let refusal = anyhow!(
+            "CDP error in Network.setCookie: {{\n  \"code\": -32602,\n  \"message\": \"Invalid parameters\"\n}}"
+        );
+        let session = anyhow!(
+            "CDP error in Network.setCookie: {{\n  \"code\": -32001,\n  \"message\": \"Session with given id not found.\"\n}}"
+        );
+        assert!(is_refusal(&refusal, "Network.setCookie"));
+        assert!(!is_refusal(&session, "Network.setCookie"));
+        assert!(!is_refusal(&refusal, "Network.deleteCookies"));
+        assert!(!is_refusal(
+            &anyhow!("connection lost"),
+            "Network.setCookie"
+        ));
     }
 
     /// `--domain` moves each cookie to the new host and keeps its scope:
@@ -864,7 +1032,9 @@ mod tests {
     fn retargeting_moves_the_partition_too() {
         let mut chip = stored("chip", "a.test");
         chip["partitionKey"] =
-            json!({"topLevelSite": "https://a.test", "hasCrossSiteAncestor": false});
+            json!({"topLevelSite": "https://a.test", "hasCrossSiteAncestor": true});
+        // A copy is for a top-level tab on the new site, so the nested-frame
+        // bit goes; without a retarget the key stays exactly as read.
         let params = params_from_json(&chip.to_string(), Some("app.b.test")).unwrap();
         assert_eq!(
             params[0]["partitionKey"],
@@ -929,6 +1099,20 @@ mod tests {
             warnings[0]
         );
         assert!(collision_warnings(&params_from_json(&text, None).unwrap()).is_empty());
+    }
+
+    /// Two partitioned cookies differing only in `hasCrossSiteAncestor` are
+    /// two cookies to Chrome, so neither replaces the other.
+    #[test]
+    fn the_whole_partition_key_tells_cookies_apart() {
+        let mut top = stored("chip", "a.test");
+        top["partitionKey"] =
+            json!({"topLevelSite": "https://a.test", "hasCrossSiteAncestor": false});
+        let mut nested = top.clone();
+        nested["partitionKey"]["hasCrossSiteAncestor"] = json!(true);
+        assert_ne!(cookie_key(&top), cookie_key(&nested));
+        assert!(collision_warnings(&[top.clone(), nested]).is_empty());
+        assert_eq!(collision_warnings(&[top.clone(), top]).len(), 1);
     }
 
     /// Every report spells out the hosts a cookie reaches, since the leading
