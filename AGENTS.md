@@ -36,7 +36,7 @@ src/
     ├── input.rs      # click/fill/type/press/hover
     ├── emulation.rs  # emulate (viewport/geolocation/blocklist)
     ├── console.rs    # console drain / live collection
-    ├── cookies.rs    # cookies (Network.getCookies over the page's session)
+    ├── cookies.rs    # cookies / set-cookie / delete-cookie (Network.* cookie calls over the page's session)
     ├── network.rs    # network drain / live collection
     ├── network_mock.rs # mock-network / remove-network-mock (Fetch domain)
     ├── css.rs        # css-styles (matched rules, cascade, var(), computed)
@@ -161,6 +161,24 @@ any code path that reads answers them. Between commands the daemon's accept
 loop also runs `pump_once` while `wants_idle_reads()`, or a request the page
 makes then would hang until the next command. Mocks are per-tab state in
 `TabEmulation`, like the blocklist.
+
+### Cookie Writes
+
+`set-cookie` and `delete-cookie` (`cookies.rs`) keep the domain rule Chrome
+uses in both directions: `.a.test` covers a.test and its subdomains, `a.test`
+is that host only. A `Set-Cookie: Domain=a.test` attribute means the former,
+but `Network.setCookie` and `Network.deleteCookies` take it as the latter, and
+`Network.getCookies` prints it that way, so `--json cookies` output writes back
+unchanged. Cookies are written by `domain`, never `url`: Chrome 159 marks every
+cookie set through an https URL Secure even when `secure` is false.
+
+`Network.setCookie` accepts cookies that break the browser's own rules (Secure
+over http, `SameSite=None` without Secure, a malformed `__Host-` cookie, an
+unknown `sameSite`, which it drops) and answers success for an expired cookie
+while storing nothing, so the only check before writing is the expiry.
+`Network.deleteCookies` answers the same whether it deleted anything, so
+`delete-cookie` lists the candidates, deletes each by its exact domain, path
+and partition, and lists again to report what went.
 
 ### Keep-alive (`caffeinate`)
 

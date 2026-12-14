@@ -485,11 +485,12 @@ pub enum Commands {
     },
 
     /// Show the cookies Chrome stores for the page's URL, HttpOnly included,
-    /// read over the daemon's connection. Partitioned cookies are returned
-    /// only when their partition matches the queried URL treated as the
-    /// top-level site: one partitioned under another embedding site may be
-    /// omitted, so its absence does not prove Chrome has no cookie for that
-    /// iframe. The table leaves values out; --header, --json and --toon print them
+    /// read over the daemon's connection. Partitioned cookies come back only
+    /// for the site the page is on, whatever --url says: a cross-site
+    /// iframe's shows up with --url set to the iframe's origin, but one
+    /// partitioned under another site needs a tab on that site, so its
+    /// absence here does not prove Chrome has none. The table leaves values
+    /// out; --header, --json and --toon print them
     Cookies {
         /// URL to read the cookies for (repeatable); defaults to the page's URL
         #[arg(long = "url", value_name = "URL")]
@@ -501,6 +502,72 @@ pub enum Commands {
         /// included, for one URL: the page's or a single --url
         #[arg(long)]
         header: bool,
+    },
+
+    /// Set a cookie, HttpOnly ones included, over the daemon's connection, or
+    /// write back the cookies `--json cookies` printed (--from-json). A domain
+    /// with a leading dot (.a.test) covers a.test and its subdomains; without
+    /// one (a.test) the cookie is for that host only, as `cookies` prints
+    /// them. An existing cookie with the same name, domain and path is
+    /// replaced. Values are never echoed
+    #[command(name = "set-cookie")]
+    SetCookie {
+        /// Cookie name
+        #[arg(
+            long,
+            required_unless_present = "from_json",
+            conflicts_with = "from_json"
+        )]
+        name: Option<String>,
+        /// Cookie value; attach one that starts with a dash, as in --value=-x
+        #[arg(
+            long,
+            required_unless_present = "from_json",
+            conflicts_with = "from_json"
+        )]
+        value: Option<String>,
+        /// .a.test for a.test and its subdomains, a.test for that host only
+        /// (default: the page's host). With --from-json, moves every cookie
+        /// to this host, each keeping its own scope
+        #[arg(long)]
+        domain: Option<String>,
+        /// Path the cookie is sent for
+        #[arg(long, default_value = "/", conflicts_with = "from_json")]
+        path: String,
+        /// Expiry, as unix seconds or an RFC 3339 date with a timezone
+        /// (2027-01-01T00:00:00Z); without it, a session cookie
+        #[arg(long, value_parser = commands::cookies::parse_expires, conflicts_with = "from_json")]
+        expires: Option<f64>,
+        /// Hide the cookie from page JavaScript
+        #[arg(long, conflicts_with = "from_json")]
+        http_only: bool,
+        /// Send the cookie over https only
+        #[arg(long, conflicts_with = "from_json")]
+        secure: bool,
+        /// SameSite: Strict, Lax or None
+        #[arg(long, value_parser = commands::cookies::parse_same_site, conflicts_with = "from_json")]
+        same_site: Option<String>,
+        /// File holding cookies as `--json cookies` prints them, or - for stdin
+        #[arg(long, value_name = "FILE")]
+        from_json: Option<String>,
+    },
+
+    /// Delete cookies by name, HttpOnly ones included, over the daemon's
+    /// connection, and print which went. Without --domain, deletes the ones
+    /// `cookies --name` lists for the page's URL; with it, those on exactly
+    /// that domain (.a.test is the cookie covering subdomains, a.test the
+    /// host-only one)
+    #[command(name = "delete-cookie")]
+    DeleteCookie {
+        /// Cookie name
+        #[arg(long)]
+        name: String,
+        /// Only the cookies on exactly this domain, as `cookies` prints it
+        #[arg(long)]
+        domain: Option<String>,
+        /// Only the cookies with exactly this path
+        #[arg(long)]
+        path: Option<String>,
     },
 
     /// Collect network requests from the page
@@ -673,6 +740,8 @@ impl Cli {
             Commands::Console { .. } => "console",
             Commands::Network { .. } => "network",
             Commands::Cookies { .. } => "cookies",
+            Commands::SetCookie { .. } => "set-cookie",
+            Commands::DeleteCookie { .. } => "delete-cookie",
             Commands::SwLogs { .. } => "sw-logs",
             Commands::RunScript { .. } => "run-script",
             Commands::Adapter { .. } => "adapter",
@@ -1327,6 +1396,50 @@ fn parse_args(named_args: &[String], raw_args: &[String]) -> Result<serde_json::
     Ok(serde_json::Value::Object(map))
 }
 
+/// `set-cookie`'s request args: its flags, except that `from_json` carries
+/// the file's text rather than its path. The CLI reads the file itself, so
+/// `-` can mean its stdin and a relative path its working directory. Stdin is
+/// read once and kept: when the daemon can't be reached, the direct fallback
+/// builds the args a second time.
+fn set_cookie_args(command: &Commands) -> Result<serde_json::Value> {
+    static STDIN: std::sync::OnceLock<std::result::Result<String, String>> =
+        std::sync::OnceLock::new();
+    let Commands::SetCookie {
+        name,
+        value,
+        domain,
+        path,
+        expires,
+        http_only,
+        secure,
+        same_site,
+        from_json,
+    } = command
+    else {
+        unreachable!("set_cookie_args is only called for set-cookie");
+    };
+    let text = match from_json.as_deref() {
+        None => None,
+        Some("-") => Some(
+            STDIN
+                .get_or_init(|| {
+                    std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())
+                })
+                .clone()
+                .map_err(|e| anyhow::anyhow!("--from-json: could not read stdin: {e}"))?,
+        ),
+        Some(file) => Some(
+            std::fs::read_to_string(file)
+                .map_err(|e| anyhow::anyhow!("--from-json: could not read {file}: {e}"))?,
+        ),
+    };
+    Ok(json!({
+        "name": name, "value": value, "domain": domain, "path": path,
+        "expires": expires, "http_only": http_only, "secure": secure,
+        "same_site": same_site, "from_json": text,
+    }))
+}
+
 fn build_request(cli: &Cli) -> Result<DaemonRequest> {
     // Resolve relative file paths to absolute so the daemon (which retains its
     // own startup CWD) resolves them correctly.
@@ -1555,6 +1668,11 @@ fn build_request(cli: &Cli) -> Result<DaemonRequest> {
         } => (
             "cookies",
             json!({"urls": urls, "names": names, "header": header}),
+        ),
+        Commands::SetCookie { .. } => ("set-cookie", set_cookie_args(&cli.command)?),
+        Commands::DeleteCookie { name, domain, path } => (
+            "delete-cookie",
+            json!({"name": name, "domain": domain, "path": path}),
         ),
         Commands::SwLogs {
             duration,
@@ -2835,6 +2953,22 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
             )
             .await
         }
+        Commands::SetCookie { .. } => {
+            let cookies = commands::cookies::params_from_args(&set_cookie_args(&cli.command)?)?;
+            commands::cookies::set_cookies(&mut client, &session_id, cookies, cli.output_format())
+                .await
+        }
+        Commands::DeleteCookie { name, domain, path } => {
+            commands::cookies::delete_cookies(
+                &mut client,
+                &session_id,
+                name,
+                domain.as_deref(),
+                path.as_deref(),
+                cli.output_format(),
+            )
+            .await
+        }
         Commands::Network {
             duration,
             r#type,
@@ -3256,6 +3390,113 @@ mod tests {
         assert_eq!(
             request.args,
             json!({"urls": ["https://a.test/", "https://b.test/x"], "names": ["sid"], "header": true})
+        );
+    }
+
+    fn set_cookie_request(args: &[&str]) -> Result<DaemonRequest> {
+        let full: Vec<&str> = ["chrome-devtools", "set-cookie"]
+            .iter()
+            .chain(args)
+            .copied()
+            .collect();
+        build_request(&Cli::try_parse_from(full)?)
+    }
+
+    /// The cookies the daemon sets for a `set-cookie` command line.
+    fn set_cookie_params(args: &[&str]) -> Vec<serde_json::Value> {
+        let request = set_cookie_request(args).unwrap();
+        assert_eq!(request.command, "set-cookie");
+        commands::cookies::params_from_args(&request.args).unwrap()
+    }
+
+    #[test]
+    fn set_cookie_flags_become_the_cookie_chrome_takes() {
+        let params = set_cookie_params(&[
+            "--name",
+            "sid",
+            "--value",
+            "s3",
+            "--domain",
+            ".a.test",
+            "--expires",
+            "2027-01-01T00:00:00Z",
+            "--http-only",
+            "--secure",
+            "--same-site",
+            "lax",
+        ]);
+        assert_eq!(
+            params,
+            vec![json!({
+                "name": "sid", "value": "s3", "domain": ".a.test", "path": "/",
+                "expires": 1_798_761_600.0, "httpOnly": true, "secure": true, "sameSite": "Lax",
+            })]
+        );
+        // Without --domain, set_cookies fills in the page's host.
+        assert_eq!(
+            set_cookie_params(&["--name", "a", "--value=-1"]),
+            vec![
+                json!({"name": "a", "value": "-1", "path": "/", "httpOnly": false, "secure": false})
+            ]
+        );
+    }
+
+    #[test]
+    fn set_cookie_reads_from_json_with_a_retarget() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cookies.json");
+        std::fs::write(
+            &file,
+            r#"[{"name":"sid","value":"v","domain":".a.test","path":"/","session":true,"expires":-1}]"#,
+        )
+        .unwrap();
+        let path = file.to_str().unwrap();
+        // The daemon gets the file's text, never a path it would resolve
+        // against its own working directory.
+        let request = set_cookie_request(&["--from-json", path]).unwrap();
+        assert!(request.args["from_json"]
+            .as_str()
+            .unwrap()
+            .contains("\"sid\""));
+        assert_eq!(
+            set_cookie_params(&["--from-json", path, "--domain", "b.test"]),
+            vec![json!({"name": "sid", "value": "v", "domain": ".b.test", "path": "/"})]
+        );
+    }
+
+    #[test]
+    fn set_cookie_refuses_mixed_or_missing_arguments() {
+        for args in [
+            &["--name", "a"][..],
+            &["--value", "1"][..],
+            &["--from-json", "x.json", "--name", "a"][..],
+            &["--from-json", "x.json", "--secure"][..],
+            &["--from-json", "x.json", "--path", "/app"][..],
+            &["--name", "a", "--value", "1", "--expires", "2027-01-01"][..],
+            &["--name", "a", "--value", "1", "--same-site", "relaxed"][..],
+        ] {
+            assert!(set_cookie_request(args).is_err(), "{args:?}");
+        }
+        let err = set_cookie_request(&["--from-json", "/nonexistent/c.json"]).unwrap_err();
+        assert!(err.to_string().contains("could not read"), "{err}");
+    }
+
+    #[test]
+    fn delete_cookie_requests_carry_name_domain_and_path() {
+        let cli = Cli::try_parse_from([
+            "chrome-devtools",
+            "delete-cookie",
+            "--name",
+            "sid",
+            "--domain",
+            ".a.test",
+        ])
+        .unwrap();
+        let request = build_request(&cli).unwrap();
+        assert_eq!(request.command, "delete-cookie");
+        assert_eq!(
+            request.args,
+            json!({"name": "sid", "domain": ".a.test", "path": null})
         );
     }
 

@@ -105,6 +105,18 @@ pub fn known_args(cmd: &str) -> &'static [&'static str] {
         "console" => &["duration", "type"],
         "network" => &["duration", "type", "request_headers", "response_headers"],
         "cookies" => &["urls", "names", "header"],
+        "set-cookie" => &[
+            "name",
+            "value",
+            "domain",
+            "path",
+            "expires",
+            "http_only",
+            "secure",
+            "same_site",
+            "from_json",
+        ],
+        "delete-cookie" => &["name", "domain", "path"],
         "sw-logs" => &["duration", "extension_id"],
         "run-script" => &[
             "file_path",
@@ -1000,6 +1012,25 @@ async fn inner_execute(
                 args.get("header")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                req.format(),
+            )
+            .await
+        }
+        "set-cookie" => {
+            let cookies = commands::cookies::params_from_args(args)?;
+            commands::cookies::set_cookies(client, session_id, cookies, req.format()).await
+        }
+        "delete-cookie" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing 'name' argument"))?;
+            commands::cookies::delete_cookies(
+                client,
+                session_id,
+                name,
+                args.get("domain").and_then(|v| v.as_str()),
+                args.get("path").and_then(|v| v.as_str()),
                 req.format(),
             )
             .await

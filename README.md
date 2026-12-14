@@ -279,8 +279,11 @@ The daemon keeps a persistent CDP session on the active page that continuously c
 | `console --type error --type warning` | Filter by level (`log`, `warn`, `info`, `error`, `debug`, `exception`) |
 | `console --duration 5000` | Live collection for 5 s (consumes events — they won't reappear on a later drain) |
 | `network` | Drain accumulated network requests |
-| `cookies [--url <url>]... [--name <name>]...` | The cookies Chrome stores for the page's URL (or each `--url`), HttpOnly and partitioned ones included (a lookup by the page URL may omit partitioned cookies set by a cross-site iframe), read over the daemon's approved connection: name, domain, path, expiry, flags and value length, values hidden. A lookup by URL: what one request sent, after `SameSite` rules, is in `network --request-headers` |
+| `cookies [--url <url>]... [--name <name>]...` | The cookies Chrome stores for the page's URL (or each `--url`), HttpOnly and partitioned ones included (partitioned ones only for the site the page is on: a cross-site iframe's with `--url` set to its origin, one partitioned under another site only from a tab on that site), read over the daemon's approved connection: name, domain, path, expiry, flags and value length, values hidden. A lookup by URL: what one request sent, after `SameSite` rules, is in `network --request-headers` |
 | `cookies --header` | The same cookies as one `Cookie` request header (`name=value; ...`), values included, for one URL (the page's or a single `--url`); `--json` / `--toon` print every field |
+| `set-cookie --name <n> --value <v> [--domain <d>] [--path /] [--expires <when>] [--http-only] [--secure] [--same-site Strict\|Lax\|None]` | Set a cookie, HttpOnly included, over the daemon's approved connection. `--domain .a.test` covers a.test and its subdomains, `--domain a.test` that host only, as `cookies` prints them; without it, the page's host. `--expires` takes unix seconds or an RFC 3339 date with a timezone; without it, a session cookie. Replaces a cookie with the same name, domain and path, and never echoes the value |
+| `set-cookie --from-json <file\|-> [--domain <host>]` | Write back what `--json cookies` printed, to restore a backup or copy a session. `--domain` moves every cookie to that host, each keeping its scope (`.a.test` → `.b.test`, `a.test` → `b.test`), partitioned ones under the new site. Expired cookies are skipped with a note; a cookie Chrome refuses fails the command, naming it, while the others stay set |
+| `delete-cookie --name <n> [--domain <d>] [--path <p>]` | Delete cookies by name, HttpOnly included: without `--domain`, the ones `cookies --name` lists for the page's URL; with it, those on exactly that domain. Prints what went, or that nothing matched and where cookies of that name do exist |
 | `network --type Fetch --type XHR` | Filter by resource type (`Document`, `Script`, `Stylesheet`, `Image`, `Font`, `XHR`, `Fetch`, `Manifest`, `Media`, `Other`) |
 | `network --duration 5000` | Live collection for 5 s |
 | `network --request-headers --response-headers` | Also show each request's headers (`>` lines) and each response's (`<` lines): what went over the wire, `Cookie` and `Set-Cookie` included, when Chrome reports it, else what the page sees; one set per redirect hop; `requestHeaders` / `responseHeaders` in `--json` |
@@ -390,7 +393,7 @@ src/
     ├── css.rs        # css-styles (matched rules, cascade status, var() resolution, computed)
     ├── webauthn.rs   # configure-webauthn (virtual authenticator on the persistent session)
     ├── console.rs    # console drain / live collection
-    ├── cookies.rs    # cookies (Network.getCookies over the page's session)
+    ├── cookies.rs    # cookies / set-cookie / delete-cookie (Network.* cookie calls over the page's session)
     ├── network.rs    # network drain / live collection
     ├── network_mock.rs # mock-network / remove-network-mock (Fetch domain)
     ├── sw_logs.rs    # extension service-worker log collection
