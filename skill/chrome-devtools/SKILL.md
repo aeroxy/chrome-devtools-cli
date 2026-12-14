@@ -903,15 +903,15 @@ chrome-devtools --target warm-squid network --type Document --type Fetch --type 
 
 # Write cookies, HttpOnly ones included. Back up first: set-cookie replaces a
 # cookie with the same name, domain and path, and delete-cookie can't be undone.
-# The backup holds every value, so it goes in a directory only you can read
-backup_dir=$(mktemp -d)
-chrome-devtools --target warm-squid --json cookies > "$backup_dir/cookies.json"
+# The backup holds every value, so it goes in a directory only you can read.
+# Change nothing unless this prints "backed up": a failed export leaves an empty file
+backup_dir=$(mktemp -d) && chrome-devtools --target warm-squid --json cookies > "$backup_dir/cookies.json" && echo "backed up"
 chrome-devtools --target warm-squid set-cookie --name sid --value abc --http-only --secure      # the page's host only
 chrome-devtools --target warm-squid set-cookie --name sid --value abc --domain .example.com    # example.com and its subdomains
 chrome-devtools --target warm-squid set-cookie --name theme --value dark --expires 2027-01-01T00:00:00Z --same-site lax
 chrome-devtools --target warm-squid delete-cookie --name sid                                   # the ones `cookies --name sid` lists
-chrome-devtools --target warm-squid set-cookie --from-json "$backup_dir/cookies.json"          # restore
-rm -r "$backup_dir"
+# Restore, and delete the backup only once that worked
+chrome-devtools --target warm-squid set-cookie --from-json "$backup_dir/cookies.json" && rm -r "$backup_dir"
 
 # Copy a session to another site: each cookie moves to the new host and keeps its scope
 chrome-devtools --target warm-squid --json cookies | chrome-devtools --target warm-squid set-cookie --from-json - --domain staging.example.com

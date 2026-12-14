@@ -315,16 +315,20 @@ fn param_from_stored(stored: &Value, retarget: Option<&str>) -> Result<Value> {
             Some((key.to_string(), v.clone()))
         })
         .collect();
-    // Chrome reports a session cookie as `expires: -1` (a negative expiry is
-    // "not set"). Sent back, that is a date in the past, and Chrome would
-    // delete the cookie rather than set it. Any other expiry goes back as it
-    // was, 0 included, so `set_cookies` skips one already past.
-    if fields.get("session").and_then(Value::as_bool) != Some(true) {
-        if let Some(expires) = fields.get("expires").and_then(Value::as_f64) {
-            if expires >= 0.0 {
-                param.insert("expires".into(), json!(expires));
-            }
-        }
+    // Chrome reports a session cookie as `session: true, expires: -1`. Sent
+    // back, -1 is a date in the past, and Chrome would delete the cookie
+    // rather than set it, so a session cookie goes back without one. A cookie
+    // that says it is not a session cookie keeps whatever expiry it has, so
+    // `set_cookies` skips one already past rather than making it a session
+    // cookie. Without `session`, a negative expiry is CDP's "not set".
+    let expires = fields.get("expires").and_then(Value::as_f64);
+    let keep = match fields.get("session").and_then(Value::as_bool) {
+        Some(true) => None,
+        Some(false) => expires,
+        None => expires.filter(|e| *e >= 0.0),
+    };
+    if let Some(expires) = keep {
+        param.insert("expires".into(), json!(expires));
     }
     if let Some(host) = retarget {
         let dot = match param.get("domain").and_then(Value::as_str) {
@@ -498,8 +502,13 @@ fn identity(c: &Value) -> Value {
 /// params), as opposed to the session, the page or the connection failing,
 /// which would fail every cookie after it too and so ends the command.
 fn is_refusal(error: &anyhow::Error, method: &str) -> bool {
+    // The error reads "CDP error in <method>: <the error object as JSON>";
+    // its `code` decides, not a number its message happens to mention.
     let text = error.to_string();
-    text.starts_with(&format!("CDP error in {method}:")) && text.contains("-32602")
+    text.strip_prefix(&format!("CDP error in {method}:"))
+        .and_then(|object| serde_json::from_str::<Value>(object.trim()).ok())
+        .and_then(|object| object["code"].as_i64())
+        == Some(-32602)
 }
 
 /// Set each cookie with `Network.setCookie`. A cookie without a domain gets
@@ -645,29 +654,20 @@ async fn deletion_candidates(
     scope: &DeleteScope<'_>,
     path: Option<&str>,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
-    let (seen, domain) = match scope {
+    let (named, domain) = match scope {
         DeleteScope::PageUrl(url) => {
             let r = client
                 .send_to_target(session_id, "Network.getCookies", json!({ "urls": [url] }))
                 .await?;
-            (r["cookies"].clone(), None)
+            (named_in(&r["cookies"], name), None)
         }
         // `getCookies` looks cookies up by URL, which misses those on other
         // paths, so a domain-wide delete lists the profile's cookies instead.
-        DeleteScope::Domain(d) => {
-            let r = client
-                .send_to_target(session_id, "Network.getAllCookies", json!({}))
-                .await?;
-            (r["cookies"].clone(), Some(*d))
-        }
+        DeleteScope::Domain(d) => (
+            profile_cookies_named(client, session_id, name).await?,
+            Some(*d),
+        ),
     };
-    let named: Vec<Value> = seen
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["name"] == name)
-        .cloned()
-        .collect();
     let matching = named
         .iter()
         .filter(|c| domain.is_none_or(|d| c["domain"] == d))
@@ -675,6 +675,29 @@ async fn deletion_candidates(
         .cloned()
         .collect();
     Ok((matching, named))
+}
+
+/// The cookies in a `Network.get*Cookies` list named `name`.
+fn named_in(cookies: &Value, name: &str) -> Vec<Value> {
+    cookies
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["name"] == name)
+        .cloned()
+        .collect()
+}
+
+/// Every cookie named `name` in the profile.
+async fn profile_cookies_named(
+    client: &mut CdpClient,
+    session_id: &str,
+    name: &str,
+) -> Result<Vec<Value>> {
+    let r = client
+        .send_to_target(session_id, "Network.getAllCookies", json!({}))
+        .await?;
+    Ok(named_in(&r["cookies"], name))
 }
 
 /// Where cookies of the name a delete missed do exist. A common name (`sid`)
@@ -720,8 +743,14 @@ pub async fn delete_cookies(
             CommandResult::output(format_structured(&json!({ "deleted": [] }), format)?)
                 .with_note(format!("[note] {msg}"))
         };
-        if !named.is_empty() {
-            result = result.with_note(same_name_hint(&named));
+        // A page-URL lookup only saw this page's cookies; the hint looks
+        // across the profile, where the cookie the caller meant may be.
+        let elsewhere = match scope {
+            DeleteScope::PageUrl(_) => profile_cookies_named(client, session_id, name).await?,
+            DeleteScope::Domain(_) => named,
+        };
+        if !elsewhere.is_empty() {
+            result = result.with_note(same_name_hint(&elsewhere));
         }
         return Ok(result);
     }
@@ -734,19 +763,30 @@ pub async fn delete_cookies(
             .send_to_target(session_id, "Network.deleteCookies", params)
             .await
         {
+            // Chrome acknowledged the earlier deletes, but only the check
+            // after the loop confirms them, and it never ran.
             let mut msg = format!(
-                "Deleted {done} of {} cookies, then failed while deleting {}, which may or \
-                 may not be gone; `cookies --name {name:?}` shows what is left",
+                "Chrome acknowledged deleting {done} of {} cookies, then the delete of {} \
+                 failed; none of them was checked, so `cookies --name {name:?}` shows what \
+                 is left",
                 matching.len(),
                 describe(c)
             );
-            for gone in &matching[..done] {
-                write!(msg, "\n  deleted: {}", describe(gone)).unwrap();
+            for acked in &matching[..done] {
+                write!(msg, "\n  acknowledged: {}", describe(acked)).unwrap();
             }
             return Err(e.context(msg));
         }
     }
-    let (left, _) = deletion_candidates(client, session_id, name, &scope, path).await?;
+    let (left, _) = deletion_candidates(client, session_id, name, &scope, path)
+        .await
+        .map_err(|e| {
+            e.context(format!(
+                "Chrome acknowledged deleting {} cookies, but the check that they are gone \
+                 failed; `cookies --name {name:?}` shows what is left",
+                matching.len()
+            ))
+        })?;
     let (gone, stayed): (Vec<Value>, Vec<Value>) = matching
         .into_iter()
         .partition(|c| !left.iter().any(|l| cookie_key(l) == cookie_key(c)));
@@ -947,10 +987,14 @@ mod tests {
         assert_eq!(params[0]["expires"], json!(0.0));
         let (send, skipped) = split_expired(params, 1_798_761_600.0);
         assert!(send.is_empty() && skipped.len() == 1);
-        // A negative expiry is how Chrome writes "not set".
+        // A cookie that says it is not a session cookie keeps even a
+        // negative expiry, and is skipped as expired.
         lasting["expires"] = json!(-1);
         let params = params_from_json(&lasting.to_string(), None).unwrap();
-        assert!(params[0].get("expires").is_none());
+        assert_eq!(params[0]["expires"], json!(-1.0));
+        // Without `session`, a negative expiry is CDP's "not set".
+        let bare = params_from_json(r#"{"name": "a", "value": "1", "expires": -1}"#, None).unwrap();
+        assert!(bare[0].get("expires").is_none());
     }
 
     /// Expiry is compared to the millisecond, and only the cookies that will
@@ -1002,8 +1046,13 @@ mod tests {
         let session = anyhow!(
             "CDP error in Network.setCookie: {{\n  \"code\": -32001,\n  \"message\": \"Session with given id not found.\"\n}}"
         );
+        // The code decides, not a number the message happens to mention.
+        let mentions = anyhow!(
+            "CDP error in Network.setCookie: {{\"code\": -32000, \"message\": \"after -32602\"}}"
+        );
         assert!(is_refusal(&refusal, "Network.setCookie"));
         assert!(!is_refusal(&session, "Network.setCookie"));
+        assert!(!is_refusal(&mentions, "Network.setCookie"));
         assert!(!is_refusal(&refusal, "Network.deleteCookies"));
         assert!(!is_refusal(
             &anyhow!("connection lost"),
