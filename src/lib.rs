@@ -796,8 +796,10 @@ fn format_uptime(secs: u64) -> String {
 }
 
 /// Endpoint as `host:port`, dropping the browser-GUID path that makes the full
-/// URL too wide to tabulate.
+/// URL too wide to tabulate. Redacted first, since a hosted endpoint can carry
+/// an API key in its userinfo or query, and these rows reach agent transcripts.
 fn short_endpoint(ws_url: &str) -> String {
+    let ws_url = &cdp::redact_endpoint(ws_url);
     // Auto-connect only ever builds ws://, but --ws-endpoint is taken verbatim
     // and may be wss://. Strip the longer scheme first: "ws://" is not a prefix
     // of "wss://", but checking in the other order would still be a trap for
@@ -946,8 +948,12 @@ fn running_daemon_endpoint(_resolved: &str) -> Option<String> {
 
 /// The pure part of [`running_daemon_endpoint`]: among `candidates` (instance
 /// key and info file), the endpoint of the live daemon for the same browser as
-/// `resolved`. The exact endpoint comes first, then the longest-running alias,
-/// which is the one most likely approved and kept alive by `caffeinate`.
+/// `resolved`. The exact endpoint comes first, then the newest alias. One port
+/// serves one browser session at a time, so when aliases name two sessions the
+/// newer one belongs to the browser running now, and the older daemon, still
+/// listening until it next talks to the browser, holds a dead connection.
+/// While a daemon for the browser is running no alias is spawned, so two live
+/// aliases of one session only come from a race or an older binary.
 ///
 /// It returns the daemon's endpoint rather than its key, so everything after
 /// it (the key, `caffeinate`, a respawn if the daemon exits a moment later)
@@ -967,7 +973,12 @@ fn pick_running_endpoint(
                 && protocol::instance_key(&info.ws_url) == *key
         })
         .collect();
-    matches.sort_by_key(|(_, info)| (info.ws_url != resolved, info.started_unix));
+    matches.sort_by_key(|(_, info)| {
+        (
+            info.ws_url != resolved,
+            std::cmp::Reverse(info.started_unix),
+        )
+    });
     matches
         .into_iter()
         .find(|(key, _)| is_live(key))
@@ -4025,16 +4036,18 @@ mod tests {
         assert_eq!(pick_running_endpoint(BARE, &misfiled, |_| true), None);
     }
 
+    /// After a restart on the same port, the old session's daemon still listens
+    /// until it next talks to the browser, and the port alone matches both.
     #[test]
-    fn pick_prefers_the_longest_running_alias() {
-        let localhost = "ws://localhost:9222/devtools/browser/uuid-one";
+    fn pick_prefers_the_newest_alias() {
+        let restarted = "ws://127.0.0.1:9222/devtools/browser/uuid-two";
         let all = candidates(&[
-            daemon_info(localhost, 1, 900),
-            daemon_info(WITH_UUID, 2, 100),
+            daemon_info(WITH_UUID, 1, 100),
+            daemon_info(restarted, 2, 900),
         ]);
         assert_eq!(
             pick_running_endpoint(BARE, &all, |_| true).as_deref(),
-            Some(WITH_UUID)
+            Some(restarted)
         );
     }
 
@@ -4062,9 +4075,16 @@ mod tests {
         );
     }
 
+    /// Parsed with the five settings' environment variables unbound, so a
+    /// `CHROME_PORT` exported where the tests run cannot change the answer.
     fn source_of(args: &[&str]) -> String {
         let argv = std::iter::once("chrome-devtools").chain(args.iter().copied());
-        let matches = Cli::command().try_get_matches_from(argv).unwrap();
+        let command = ["ws_endpoint", "port", "user_data_dir", "browser", "channel"]
+            .into_iter()
+            .fold(Cli::command(), |c, id| {
+                c.mut_arg(id, |a| a.env(None::<&'static str>))
+            });
+        let matches = command.try_get_matches_from(argv).unwrap();
         let cli = Cli::from_arg_matches(&matches).unwrap();
         endpoint_source(&cli, &matches)
     }
@@ -4073,19 +4093,6 @@ mod tests {
     /// value is left out, since the hint shows it redacted already.
     #[test]
     fn endpoint_source_names_the_flags_wherever_they_were_written() {
-        // Only meaningful when the environment sets none of the five.
-        let env_set = [
-            "CHROME_WS_ENDPOINT",
-            "CHROME_PORT",
-            "CHROME_USER_DATA_DIR",
-            "CHROME_BROWSER",
-            "CHROME_CHANNEL",
-        ]
-        .iter()
-        .any(|v| std::env::var_os(v).is_some());
-        if env_set {
-            return;
-        }
         assert_eq!(source_of(&["--port", "9333", "list-pages"]), "--port 9333");
         assert_eq!(source_of(&["list-pages", "--port", "9333"]), "--port 9333");
         assert_eq!(
@@ -4114,6 +4121,31 @@ mod tests {
             short_endpoint("wss://example.test:9222"),
             "example.test:9222"
         );
+    }
+
+    /// list-daemons rows and the new-connection hint both print other
+    /// daemons' endpoints, which a hosted service may give an API key.
+    #[test]
+    fn short_endpoint_hides_credentials() {
+        for (url, shown) in [
+            ("wss://user:key@h.test/devtools/browser", "***@h.test"),
+            ("wss://h.test?token=secret", "h.test?***"),
+            ("wss://h.test/devtools/browser?apiKey=secret", "h.test"),
+        ] {
+            assert_eq!(short_endpoint(url), shown, "{url}");
+        }
+        let hint = new_connection_hint(
+            &[daemon_info(
+                "wss://user:pw-s3cr3t@h.test/x?token=tk-s3cr3t",
+                7,
+                0,
+            )],
+            0,
+            "ws://127.0.0.1:1/devtools/browser",
+            "--port 1",
+        )
+        .unwrap();
+        assert!(!hint.contains("s3cr3t"), "{hint}");
     }
 
     /// `kill-daemon` must not signal while it cannot hold the startup lock:
