@@ -150,6 +150,8 @@ pub fn instance_key(ws_url: &str) -> String {
 /// browser, which must still get a fresh daemon. Anything else, `wss://`, other
 /// hosts, page endpoints, a query (Kitesurf's `?s=2` is a separate browser) or
 /// userinfo, matches only itself, so reuse of a remote daemon is unchanged.
+/// So does `localhost`: it can reach `::1` first, and a second browser can
+/// listen there on the same port number as the one on `127.0.0.1`.
 pub fn same_browser(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -163,7 +165,7 @@ pub fn same_browser(a: &str, b: &str) -> bool {
     }
 }
 
-/// Port and session UUID of `ws://<loopback>:<port>/devtools/browser[/<uuid>]`,
+/// Port and session UUID of `ws://127.0.0.1:<port>/devtools/browser[/<uuid>]`,
 /// or `None` for any endpoint that is not exactly that shape.
 fn local_browser_endpoint(url: &str) -> Option<(u16, Option<&str>)> {
     let (authority, path) = url.strip_prefix("ws://")?.split_once('/')?;
@@ -171,7 +173,8 @@ fn local_browser_endpoint(url: &str) -> Option<(u16, Option<&str>)> {
         return None;
     }
     let (host, port) = authority.rsplit_once(':')?;
-    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+    // The only host auto-connect and `--port` build.
+    if host != "127.0.0.1" {
         return None;
     }
     // `parse` alone would take "+9222" as the same port as "9222".
@@ -410,18 +413,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn localhost_and_the_loopback_address_name_one_browser() {
-        assert!(same_browser(
-            "ws://localhost:9222/devtools/browser",
-            ACTIVE_PORT_URL
-        ));
-        assert!(same_browser(
-            "ws://LocalHost:9222/devtools/browser/5a2c0d1e-7f3b-4c2d-9e8f-0123456789ab",
-            ACTIVE_PORT_URL
-        ));
-    }
-
     /// Pins the same rule as `instance_key_distinguishes_browser_sessions_on_one_port`.
     #[test]
     fn restarted_sessions_on_one_port_stay_apart() {
@@ -465,6 +456,14 @@ mod tests {
             (
                 "ws://127.0.0.1:9222/devtools/browser",
                 "ws://192.168.1.5:9222/devtools/browser",
+            ),
+            (
+                "ws://localhost:9222/devtools/browser",
+                "ws://127.0.0.1:9222/devtools/browser/uuid",
+            ),
+            (
+                "ws://localhost:9222/devtools/browser",
+                "ws://localhost:9222/devtools/browser/uuid",
             ),
             (
                 "ws://127.0.0.1:9222/devtools/browser",
