@@ -15,7 +15,7 @@ pub mod telemetry;
 use crate::protocol::DaemonRequest;
 use anyhow::Result;
 use clap::error::ErrorKind;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::json;
 use std::ffi::OsString;
 
@@ -929,6 +929,210 @@ fn print_daemon_list(format: format::OutputFormat) -> Result<()> {
     Ok(())
 }
 
+/// The endpoint of a running daemon attached to the browser `resolved` names,
+/// if there is one, so this command reuses its approved connection instead of
+/// spawning a daemon whose handshake the browser may ask a human to approve.
+#[cfg(unix)]
+fn running_daemon_endpoint(resolved: &str) -> Option<String> {
+    pick_running_endpoint(resolved, &daemon_infos(), daemon_is_live)
+}
+
+/// No cheap liveness probe on Windows yet, so a command there reuses only the
+/// daemon its exact endpoint keys, as before.
+#[cfg(not(unix))]
+fn running_daemon_endpoint(_resolved: &str) -> Option<String> {
+    None
+}
+
+/// The pure part of [`running_daemon_endpoint`]: among `candidates` (instance
+/// key and info file), the endpoint of the live daemon for the same browser as
+/// `resolved`. The exact endpoint comes first, then the longest-running alias,
+/// which is the one most likely approved and kept alive by `caffeinate`.
+///
+/// It returns the daemon's endpoint rather than its key, so everything after
+/// it (the key, `caffeinate`, a respawn if the daemon exits a moment later)
+/// works from one endpoint.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn pick_running_endpoint(
+    resolved: &str,
+    candidates: &[(String, protocol::DaemonInfo)],
+    is_live: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let mut matches: Vec<&(String, protocol::DaemonInfo)> = candidates
+        .iter()
+        // A daemon files its info under the key of its own endpoint; one that
+        // does not would send this command to a socket nobody checked.
+        .filter(|(key, info)| {
+            protocol::same_browser(&info.ws_url, resolved)
+                && protocol::instance_key(&info.ws_url) == *key
+        })
+        .collect();
+    matches.sort_by_key(|(_, info)| (info.ws_url != resolved, info.started_unix));
+    matches
+        .into_iter()
+        .find(|(key, _)| is_live(key))
+        .map(|(_, info)| info.ws_url.clone())
+}
+
+/// Every daemon of this user with a readable info file, live or not.
+#[cfg(unix)]
+fn daemon_infos() -> Vec<(String, protocol::DaemonInfo)> {
+    protocol::enumerate_instance_keys()
+        .into_iter()
+        .filter_map(|key| read_daemon_info_checked(&key).map(|info| (key, info)))
+        .collect()
+}
+
+/// Whether the daemon for `key` is running: its PID names a live process and
+/// something answers on its socket.
+#[cfg(unix)]
+fn daemon_is_live(key: &str) -> bool {
+    read_pid_file_checked(&protocol::pid_path(key))
+        .ok()
+        .as_deref()
+        .and_then(parse_pid_file_contents)
+        .is_some_and(daemon_pid_alive)
+        && daemon_listening_at(&protocol::socket_path(key))
+}
+
+/// Daemons other than `key` that are running now, for the hint after a failed
+/// new connection.
+fn other_live_daemons(key: &str) -> Vec<protocol::DaemonInfo> {
+    #[cfg(unix)]
+    {
+        daemon_infos()
+            .into_iter()
+            .filter(|(k, _)| k != key && daemon_is_live(k))
+            .map(|(_, info)| info)
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = key;
+        Vec::new()
+    }
+}
+
+/// What to tell the caller when the daemon this command just started could
+/// not connect while other daemons are running: the usual cause is connection
+/// flags or `CHROME_*` variables that differ from the ones that started them,
+/// and the agent cannot see an exported variable in the command it typed.
+/// `None` when no other daemon runs, since then there is nothing to point at.
+fn new_connection_hint(
+    others: &[protocol::DaemonInfo],
+    now_unix: u64,
+    endpoint: &str,
+    source: &str,
+) -> Option<String> {
+    if others.is_empty() {
+        return None;
+    }
+    let list = others
+        .iter()
+        .map(|info| {
+            let up = now_unix
+                .checked_sub(info.started_unix)
+                .filter(|_| info.started_unix > 0)
+                .map_or_else(String::new, |s| format!(", up {}", format_uptime(s)));
+            format!(
+                "{} at {} (PID {}{up})",
+                info.browser,
+                short_endpoint(&info.ws_url),
+                info.pid
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!(
+        "Already running: {list}.\nThis command resolved {endpoint} from {source}, which \
+         none of them serves, so it asked for a new connection.\nIf you meant one of those \
+         browsers, rerun with the connection flags that started its daemon (none for the \
+         user's own browser) instead of waiting for approval."
+    ))
+}
+
+/// The connection settings this command was given, each as the caller wrote
+/// it: a flag, or an environment variable they may not know is exported.
+fn endpoint_source(cli: &Cli, matches: &clap::ArgMatches) -> String {
+    use clap::parser::ValueSource;
+    let settings = [
+        ("ws_endpoint", "--ws-endpoint", "CHROME_WS_ENDPOINT", None),
+        (
+            "port",
+            "--port",
+            "CHROME_PORT",
+            cli.port.map(|p| p.to_string()),
+        ),
+        (
+            "user_data_dir",
+            "--user-data-dir",
+            "CHROME_USER_DATA_DIR",
+            cli.user_data_dir.clone(),
+        ),
+        (
+            "browser",
+            "--browser",
+            "CHROME_BROWSER",
+            Some(cli.browser.clone()),
+        ),
+        (
+            "channel",
+            "--channel",
+            "CHROME_CHANNEL",
+            Some(cli.channel.clone()),
+        ),
+    ];
+    let given: Vec<String> = settings
+        .into_iter()
+        .filter_map(|(id, flag, env, value)| {
+            // The endpoint itself is shown redacted beside this, so its value
+            // (which may hold a key) is not repeated.
+            let shown = |sep: &str| {
+                value
+                    .as_ref()
+                    .map_or(String::new(), |v| format!("{sep}{v}"))
+            };
+            match matches.value_source(id)? {
+                ValueSource::CommandLine => Some(format!("{flag}{}", shown(" "))),
+                ValueSource::EnvVariable => Some(format!("{env}{} in the environment", shown("="))),
+                _ => None,
+            }
+        })
+        .collect();
+    if given.is_empty() {
+        "auto-connect with no connection flags".to_string()
+    } else {
+        given.join(", ")
+    }
+}
+
+/// Add [`new_connection_hint`] to the failure of a daemon this command just
+/// spawned for `ws_url`.
+fn add_new_connection_hint(
+    resp: &mut protocol::DaemonResponse,
+    cli: &Cli,
+    matches: &clap::ArgMatches,
+    key: &str,
+    ws_url: &str,
+) {
+    // The code, not the text, which pages can imitate.
+    if resp.success || resp.error_code != Some(error::ErrorCode::ChromeConnection.code()) {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Some(hint) = new_connection_hint(
+        &other_live_daemons(key),
+        now,
+        &cdp::redact_endpoint(ws_url),
+        &endpoint_source(cli, matches),
+    ) {
+        resp.error.push_str("\n\n");
+        resp.error.push_str(&hint);
+    }
+}
+
 /// Stop the daemon instance identified by `key`, removing its socket, info and
 /// PID files.
 ///
@@ -1167,6 +1371,26 @@ fn pid_file_missing(e: &anyhow::Error) -> bool {
 /// reporting.
 #[cfg(unix)]
 pub(crate) fn read_pid_file_checked(path: &std::path::Path) -> Result<String> {
+    read_owned_file_checked(path, MAX_PID_FILE_LEN, "PID file")
+}
+
+/// Largest daemon info file we will read. A remote endpoint can carry a long
+/// token, but nothing a daemon writes comes near this.
+#[cfg(unix)]
+const MAX_INFO_FILE_LEN: u64 = 64 * 1024;
+
+/// A daemon's info file, read with the same checks as its PID file, since the
+/// endpoint in it decides which daemon a command is sent to.
+#[cfg(unix)]
+fn read_daemon_info_checked(key: &str) -> Option<protocol::DaemonInfo> {
+    let text =
+        read_owned_file_checked(&protocol::info_path(key), MAX_INFO_FILE_LEN, "info file").ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The checks [`read_pid_file_checked`] describes, for any small daemon file.
+#[cfg(unix)]
+fn read_owned_file_checked(path: &std::path::Path, max_len: u64, what: &str) -> Result<String> {
     use anyhow::Context as _;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -1174,10 +1398,10 @@ pub(crate) fn read_pid_file_checked(path: &std::path::Path) -> Result<String> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .with_context(|| format!("Failed to open PID file {}", path.display()))?;
+        .with_context(|| format!("Failed to open {what} {}", path.display()))?;
     let md = f
         .metadata()
-        .with_context(|| format!("Failed to read metadata of PID file {}", path.display()))?;
+        .with_context(|| format!("Failed to read metadata of {what} {}", path.display()))?;
     // SAFETY: geteuid() is a pure kernel query with no preconditions; it is
     // thread-safe and cannot fail.
     if !md.is_file() || md.uid() != unsafe { libc::geteuid() } {
@@ -1192,12 +1416,12 @@ pub(crate) fn read_pid_file_checked(path: &std::path::Path) -> Result<String> {
     // 60 spaces, then megabytes of anything) still parses as a usable PID.
     // Seeing the extra byte is what makes rejection possible. The cap is also
     // what keeps a large file at this path out of memory.
-    f.take(MAX_PID_FILE_LEN + 1)
+    f.take(max_len + 1)
         .read_to_string(&mut s)
-        .with_context(|| format!("Failed to read PID file {}", path.display()))?;
-    if s.len() as u64 > MAX_PID_FILE_LEN {
+        .with_context(|| format!("Failed to read {what} {}", path.display()))?;
+    if s.len() as u64 > max_len {
         anyhow::bail!(
-            "PID file {} is larger than {MAX_PID_FILE_LEN} bytes; refusing to trust it",
+            "{what} {} is larger than {max_len} bytes; refusing to trust it",
             path.display()
         );
     }
@@ -2043,8 +2267,18 @@ fn normalize_cli_args(args: &mut Vec<OsString>) {
 pub async fn run() -> Result<()> {
     let mut raw_args: Vec<OsString> = std::env::args_os().collect();
     normalize_cli_args(&mut raw_args);
-    let cli = match Cli::try_parse_from(raw_args) {
-        Ok(c) => c,
+    // Parsed through `ArgMatches` rather than `Cli::try_parse_from`, so a failed
+    // new connection can say whether its endpoint came from a flag or from an
+    // exported `CHROME_*` variable (`endpoint_source`).
+    let parsed = Cli::command()
+        .try_get_matches_from(raw_args)
+        .and_then(|matches| {
+            Cli::from_arg_matches(&matches)
+                .map(|cli| (cli, matches))
+                .map_err(|e| e.format(&mut Cli::command()))
+        });
+    let (cli, matches) = match parsed {
+        Ok(p) => p,
         Err(e) => {
             if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
                 e.exit();
@@ -2170,8 +2404,9 @@ pub async fn run() -> Result<()> {
             // so `--browser edge kill-daemon` can only ever stop the Edge
             // daemon. Resolution needs the browser to be reachable, which a
             // dead browser with an orphaned daemon is not — hence the pointer
-            // to --all, which needs no endpoint.
-            let ws_url = browser::resolve_ws_url(
+            // to --all, which needs no endpoint. It stops the daemon these
+            // flags would send a command to, which may be an alias's.
+            let resolved = browser::resolve_ws_url(
                 cli.ws_endpoint.as_deref(),
                 cli.port,
                 cli.user_data_dir.as_deref(),
@@ -2185,6 +2420,7 @@ pub async fn run() -> Result<()> {
                      and you just want to stop leftover daemons, use --all."
                 )
             })?;
+            let ws_url = running_daemon_endpoint(&resolved).unwrap_or(resolved);
             stop_daemon_instance(&protocol::instance_key(&ws_url)).await?;
         }
 
@@ -2327,13 +2563,17 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
 
-    let ws_url = browser::resolve_ws_url(
+    let resolved = browser::resolve_ws_url(
         cli.ws_endpoint.as_deref(),
         cli.port,
         cli.user_data_dir.as_deref(),
         &cli.browser,
         &cli.channel,
     )?;
+    // A running daemon for the same browser under another spelling of its
+    // endpoint (`--port` against auto-connect, say) serves this command, so
+    // it does not open a second connection for the browser to ask about.
+    let ws_url = running_daemon_endpoint(&resolved).unwrap_or(resolved);
 
     let request = build_request(&cli)?;
 
@@ -2343,7 +2583,7 @@ pub async fn run() -> Result<()> {
     let key = protocol::instance_key(&ws_url);
 
     if matches!(cli.command, Commands::Caffeinate) {
-        return caffeinate(&cli, &ws_url, &key, &request).await;
+        return caffeinate(&cli, &matches, &ws_url, &key, &request).await;
     }
 
     // Try daemon first
@@ -2362,7 +2602,8 @@ pub async fn run() -> Result<()> {
 
     // Retry via daemon
     match client::send_to_daemon(&key, &request).await {
-        Ok(resp) => {
+        Ok(mut resp) => {
+            add_new_connection_hint(&mut resp, &cli, &matches, &key, &ws_url);
             print_response(&resp, cli.output_format());
             Ok(())
         }
@@ -2384,7 +2625,13 @@ const CAFFEINATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 /// follows a command someone ran. Respawning once the connection has died
 /// would put up a prompt nobody asked for, and another after every check that
 /// timed out waiting on it.
-async fn caffeinate(cli: &Cli, ws_url: &str, key: &str, request: &DaemonRequest) -> Result<()> {
+async fn caffeinate(
+    cli: &Cli,
+    matches: &clap::ArgMatches,
+    ws_url: &str,
+    key: &str,
+    request: &DaemonRequest,
+) -> Result<()> {
     let name = browser::display_name(&cli.browser);
     let started = std::time::Instant::now();
     let first = match client::send_to_daemon(key, request).await {
@@ -2392,7 +2639,9 @@ async fn caffeinate(cli: &Cli, ws_url: &str, key: &str, request: &DaemonRequest)
         Err(_) => {
             client::spawn_daemon(ws_url, &browser::canonical_name(&cli.browser))?;
             client::wait_for_daemon(key).await?;
-            client::send_to_daemon(key, request).await?
+            let mut resp = client::send_to_daemon(key, request).await?;
+            add_new_connection_hint(&mut resp, cli, matches, key, ws_url);
+            resp
         }
     };
     // A typed lost connection ends caffeinate with the same stop guidance as a
@@ -3701,6 +3950,156 @@ mod tests {
         // Degrades to the input rather than empty when the shape is unexpected.
         assert_eq!(short_endpoint("127.0.0.1:9222"), "127.0.0.1:9222");
         assert_eq!(short_endpoint(""), "");
+    }
+
+    fn daemon_info(ws_url: &str, pid: u32, started_unix: u64) -> protocol::DaemonInfo {
+        protocol::DaemonInfo {
+            browser: "chrome".into(),
+            ws_url: ws_url.into(),
+            pid,
+            started_unix,
+            version: None,
+        }
+    }
+
+    /// Candidates as the temp directory lists them: each under its own key.
+    fn candidates(infos: &[protocol::DaemonInfo]) -> Vec<(String, protocol::DaemonInfo)> {
+        infos
+            .iter()
+            .map(|i| (protocol::instance_key(&i.ws_url), i.clone()))
+            .collect()
+    }
+
+    const BARE: &str = "ws://127.0.0.1:9222/devtools/browser";
+    const WITH_UUID: &str = "ws://127.0.0.1:9222/devtools/browser/uuid-one";
+
+    #[test]
+    fn pick_prefers_the_exact_endpoint() {
+        let all = candidates(&[daemon_info(WITH_UUID, 1, 100), daemon_info(BARE, 2, 500)]);
+        assert_eq!(
+            pick_running_endpoint(BARE, &all, |_| true).as_deref(),
+            Some(BARE)
+        );
+        assert_eq!(
+            pick_running_endpoint(WITH_UUID, &all, |_| true).as_deref(),
+            Some(WITH_UUID)
+        );
+    }
+
+    /// Today's case: the caffeinated daemon has the UUID, `--port` does not.
+    #[test]
+    fn pick_takes_a_live_alias_when_the_exact_daemon_is_gone() {
+        let all = candidates(&[daemon_info(WITH_UUID, 1, 100), daemon_info(BARE, 2, 500)]);
+        let exact_key = protocol::instance_key(BARE);
+        assert_eq!(
+            pick_running_endpoint(BARE, &all, |k| k != exact_key).as_deref(),
+            Some(WITH_UUID)
+        );
+        let only_alias = candidates(&[daemon_info(WITH_UUID, 1, 100)]);
+        assert_eq!(
+            pick_running_endpoint(BARE, &only_alias, |_| true).as_deref(),
+            Some(WITH_UUID)
+        );
+    }
+
+    #[test]
+    fn pick_skips_dead_and_unrelated_daemons() {
+        let headless = "ws://127.0.0.1:50123/devtools/browser/headless";
+        let remote = "wss://kitesurf.dev/devtools/browser";
+        let restarted = "ws://127.0.0.1:9222/devtools/browser/uuid-two";
+        let all = candidates(&[
+            daemon_info(headless, 1, 100),
+            daemon_info(remote, 2, 100),
+            daemon_info(restarted, 3, 100),
+            daemon_info(BARE, 4, 100),
+        ]);
+        let bare_key = protocol::instance_key(BARE);
+        // Its only alias is dead, and the rest are other browsers.
+        assert_eq!(
+            pick_running_endpoint(WITH_UUID, &all, |k| k != bare_key),
+            None
+        );
+        assert_eq!(pick_running_endpoint(WITH_UUID, &all, |_| false), None);
+        // An info file filed under a key that is not its endpoint's.
+        let misfiled = vec![("0000000000000000".to_string(), daemon_info(WITH_UUID, 5, 1))];
+        assert_eq!(pick_running_endpoint(BARE, &misfiled, |_| true), None);
+    }
+
+    #[test]
+    fn pick_prefers_the_longest_running_alias() {
+        let localhost = "ws://localhost:9222/devtools/browser/uuid-one";
+        let all = candidates(&[
+            daemon_info(localhost, 1, 900),
+            daemon_info(WITH_UUID, 2, 100),
+        ]);
+        assert_eq!(
+            pick_running_endpoint(BARE, &all, |_| true).as_deref(),
+            Some(WITH_UUID)
+        );
+    }
+
+    #[test]
+    fn new_connection_hint_names_the_running_daemons_and_the_source() {
+        let others = [daemon_info(WITH_UUID, 36850, 1_000)];
+        let hint = new_connection_hint(
+            &others,
+            1_000 + 5 * 3600 + 17 * 60,
+            "ws://127.0.0.1:50123/devtools/browser",
+            "CHROME_PORT=50123 in the environment",
+        )
+        .unwrap();
+        assert!(
+            hint.contains("chrome at 127.0.0.1:9222 (PID 36850, up 5h17m)"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("ws://127.0.0.1:50123/devtools/browser from CHROME_PORT=50123"),
+            "{hint}"
+        );
+        assert_eq!(
+            new_connection_hint(&[], 0, "ws://127.0.0.1:1/devtools/browser", "--port 1"),
+            None
+        );
+    }
+
+    fn source_of(args: &[&str]) -> String {
+        let argv = std::iter::once("chrome-devtools").chain(args.iter().copied());
+        let matches = Cli::command().try_get_matches_from(argv).unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        endpoint_source(&cli, &matches)
+    }
+
+    /// The flags are global, so they may follow the subcommand. The endpoint's
+    /// value is left out, since the hint shows it redacted already.
+    #[test]
+    fn endpoint_source_names_the_flags_wherever_they_were_written() {
+        // Only meaningful when the environment sets none of the five.
+        let env_set = [
+            "CHROME_WS_ENDPOINT",
+            "CHROME_PORT",
+            "CHROME_USER_DATA_DIR",
+            "CHROME_BROWSER",
+            "CHROME_CHANNEL",
+        ]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some());
+        if env_set {
+            return;
+        }
+        assert_eq!(source_of(&["--port", "9333", "list-pages"]), "--port 9333");
+        assert_eq!(source_of(&["list-pages", "--port", "9333"]), "--port 9333");
+        assert_eq!(
+            source_of(&["list-pages", "--browser", "edge", "--channel", "beta"]),
+            "--browser edge, --channel beta"
+        );
+        assert_eq!(
+            source_of(&["--ws-endpoint", "wss://h.test/x?token=k", "list-pages"]),
+            "--ws-endpoint"
+        );
+        assert_eq!(
+            source_of(&["list-pages"]),
+            "auto-connect with no connection flags"
+        );
     }
 
     /// --ws-endpoint is taken verbatim, so a wss:// URL reaches this function

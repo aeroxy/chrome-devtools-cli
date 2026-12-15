@@ -455,7 +455,7 @@ fn connect_timeout() -> std::time::Duration {
 /// the query string (`?token=`, `?apiKey=`) or the userinfo (`user:key@`), and
 /// errors end up in logs and agent transcripts. The path stays, so a local
 /// browser's `/devtools/browser/<id>` is still there to debug with.
-fn redact_endpoint(ws_url: &str) -> String {
+pub(crate) fn redact_endpoint(ws_url: &str) -> String {
     let (scheme, rest) = match ws_url.split_once("://") {
         Some((scheme, rest)) => (format!("{scheme}://"), rest),
         None => (String::new(), ws_url),
@@ -497,6 +497,9 @@ impl CdpClient {
                 anyhow!(
                     "Timed out after {}s connecting to {browser} at {shown_url}. {browser} may be \
                      waiting for a human to approve the remote-debugging connection dialog. \
+                     If this command used different connection flags or CHROME_* variables \
+                     from commands that worked, it asked for a new connection: drop them and \
+                     rerun once. \
                      If you are an automated agent: do not retry in a loop and do not run \
                      kill-daemon (it will not fix this and will require a fresh approval) — \
                      stop and ask the human to check {browser}, then retry once.",

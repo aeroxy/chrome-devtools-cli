@@ -151,6 +151,17 @@ fn inspect_ws_url(port: u16) -> String {
     format!("ws://127.0.0.1:{port}/devtools/browser")
 }
 
+/// The warning for a profile the CLI could not read, printed on every command that takes the fallback.
+///
+/// It used to suggest `--port` to silence it, and agents did: `--port 9222` spells the browser's endpoint without the session UUID, so before daemons were matched by browser (`protocol::same_browser`), that one flag started a second daemon next to the approved one and made the browser ask for approval again.
+fn fallback_warning(path: &Path, error: &std::io::Error, port: u16) -> String {
+    format!(
+        "Warning: cannot read {}: {error}. Using the chrome://inspect server on port {port} \
+         instead. This is harmless: keep running the same commands.",
+        path.display()
+    )
+}
+
 /// Read DevToolsActivePort file and construct the WebSocket URL.
 ///
 /// With `fallback_port`, a file this process is not permitted to read yields the chrome://inspect server on that port, when there is one, instead of an error.
@@ -171,11 +182,7 @@ fn read_devtools_active_port(
                 None => String::new(),
                 // Only a chrome://inspect server can be this profile's own, since Chrome 136+ ignores --remote-debugging-port on the default profile.
                 Some((port, Ok(PortServer::Inspect))) => {
-                    eprintln!(
-                        "Warning: cannot read {}: {e}. Connecting to port {port} instead; \
-                         pass --port or set CHROME_PORT to connect by port without this warning.",
-                        port_path.display()
-                    );
+                    eprintln!("{}", fallback_warning(&port_path, &e, port));
                     return Ok(inspect_ws_url(port));
                 }
                 Some((port, Ok(PortServer::Launched(_)))) => format!(
@@ -753,5 +760,18 @@ mod tests {
         // The OS's own reason, which the message used to drop.
         assert!(err.contains("os error"), "{err}");
         assert!(!err.contains("Enable the remote debugging server"), "{err}");
+    }
+
+    /// Agents read a warning as something to fix. This one used to say how to
+    /// silence it with `--port`, which spawned a second daemon beside the
+    /// approved one.
+    #[test]
+    fn fallback_warning_does_not_suggest_a_port_flag() {
+        let denied = std::io::Error::from(ErrorKind::PermissionDenied);
+        let warning = fallback_warning(Path::new("/p/DevToolsActivePort"), &denied, 9222);
+        assert!(warning.contains("/p/DevToolsActivePort"), "{warning}");
+        assert!(warning.contains("port 9222"), "{warning}");
+        assert!(!warning.contains("--port"), "{warning}");
+        assert!(!warning.contains("CHROME_PORT"), "{warning}");
     }
 }
