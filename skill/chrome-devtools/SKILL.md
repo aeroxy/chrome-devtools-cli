@@ -41,7 +41,7 @@ change between launches. Auto-connect does this for you, which is why no URL is
 needed. A daemon is spawned on first invocation and reused across commands
 (5-minute idle timeout by default, set by `DAEMON_IDLE_TIMEOUT_SECS`).
 
-If the OS will not let the CLI read that file, remote debugging is usually still on. For the default profile the CLI then connects to port 9222 instead and prints `Warning: cannot read ...DevToolsActivePort: Operation not permitted ...`. To use another port, pass `--port <n>` with the port shown at `chrome://inspect/#remote-debugging`. `--port` also works for a browser launched with `--remote-debugging-port`. See "Failure Handling: cannot read DevToolsActivePort" below for what to tell the user.
+If the OS will not let the CLI read that file, remote debugging is usually still on. For the default profile the CLI then uses the chrome://inspect server on port 9222 instead and prints `Warning: cannot read ...DevToolsActivePort: Operation not permitted ...`. The warning is harmless: keep running the same commands. Pass `--port <n>` only when that fallback cannot connect, with the port shown at `chrome://inspect/#remote-debugging`; `--port` also works for a browser launched with `--remote-debugging-port`. See "Failure Handling: cannot read DevToolsActivePort" below for what to tell the user.
 
 **Microsoft Edge** works the same — it is Chromium and speaks the same protocol.
 Add `--browser edge` so auto-connect reads Edge's profile instead of Chrome's
@@ -95,6 +95,15 @@ so quit first or use a different `--user-data-dir`), and a fresh Edge profile is
 not the clean room it looks like — Edge's first-run import pulls open tabs and
 extensions from your default browser, so a `mktemp -d` profile can come up
 holding your real session.
+
+## Use the daemon that is already running
+
+Each new connection to the user's own browser makes it ask the human to approve it, and the human is often away, so a command that opens one can hang until it times out. A running daemon already holds an approved connection, and `chrome-devtools caffeinate` keeps it open.
+
+- Before your first command, and whenever you are unsure, run `chrome-devtools list-daemons`. It only reads local files and never connects to a browser.
+- If a daemon for the browser you want is running, use the same connection flags as the command that started it: none, for the user's everyday browser. Do not add `--port`, `--ws-endpoint`, `--user-data-dir`, `--browser` or `--channel`, or set `CHROME_PORT`, `CHROME_WS_ENDPOINT`, `CHROME_USER_DATA_DIR`, `CHROME_BROWSER` or `CHROME_CHANNEL`, to reach a browser that already has a daemon, and keep them out of helper scripts. The port in the endpoint column is not a hint to pass `--port`.
+- If a command hangs and then fails with "Timed out ... waiting for a human to approve" right after you changed connection flags or environment, the change asked for a new connection. Drop it and rerun once with the flags the daemon was started with, instead of waiting for the approval. When other daemons are running, the error lists them and names the flag or variable that pointed elsewhere.
+- Connection flags are for reaching a different browser on purpose: a headless instance (`--user-data-dir`), a remote one (`--ws-endpoint`), Edge (`--browser edge`). Each of those gets its own daemon, and its own approval where the browser asks for one.
 
 ## ⚠️ Critical: How Page Targeting Works
 
@@ -747,7 +756,9 @@ are only the ones you opened. Until you have confirmed that, treat the port as
 fronting the user's real, signed-in session.
 
 **One daemon per browser endpoint.** A daemon is identified by the endpoint it
-is attached to, so the user's Chrome, the user's Edge, and each headless
+is attached to.
+Endpoints that name the same local browser, such as the chrome://inspect port with and without its session UUID, share one daemon: a command uses a running daemon for that browser before it starts a new one.
+So the user's Chrome, the user's Edge, and each headless
 instance each get their own — you can drive them concurrently, and a command
 can never be answered by a daemon attached to a different browser. Two
 consequences for the recipe above:
@@ -1075,8 +1086,8 @@ connection whatever the timeout.
 
 **To keep an approved connection open for the rest of a session** (the user
 asks for it, or agrees when you suggest it), run `chrome-devtools caffeinate`
-in the background, with the same `--browser`/`--user-data-dir`/`--port` flags as
-your other commands. It never returns while the connection is fine: it checks
+in the background, with the same connection flags as the command that started the daemon (none for the user's everyday browser). While it runs, every command for that browser reuses its daemon: never start a second `caffeinate` for the same browser, and never add connection flags to get a connection of your own.
+It never returns while the connection is fine: it checks
 it every 10 seconds, which also stops the running daemon from timing out, with
 no restart needed. It exits only when the connection is lost, with an error
 that says "Lost the connection to <browser>" (exit code 9, or 6 if the daemon
@@ -1097,10 +1108,10 @@ No command waits forever on a connected browser any more:
 
 This means the CLI was not allowed into the browser's profile directory. It does **not** mean remote debugging is off, so do not tell the user to enable it.
 
-- **Default profile:** the CLI has already tried the chrome://inspect server on port 9222, and the warning means it connected there. If the command succeeded, carry on; add `--port 9222` to later commands to skip the warning. It cannot tell Chrome's chrome://inspect server from Edge's, so if the pages you see are not the ones you expected (under `--browser edge`, say), ask the user for the right port.
-- **Fallback cannot connect, or the error came from an explicit `--user-data-dir`:** ask the user for the port shown at `chrome://inspect/#remote-debugging` (Edge: `edge://inspect/#remote-debugging`) and pass it as `--port <n>` on every command. If the error says the browser on 9222 was launched with `--remote-debugging-port`, that port belongs to a separate instance, not the user's everyday browser.
+- **Default profile:** the CLI has already tried the chrome://inspect server on port 9222, and the warning means it connected there. If the command succeeded, carry on with the same commands and ignore the warning; do not add `--port 9222` to silence it. It cannot tell Chrome's chrome://inspect server from Edge's, so if the pages you see are not the ones you expected (under `--browser edge`, say), ask the user for the right port.
+- **Fallback cannot connect, or the error came from an explicit `--user-data-dir`:** ask the user for the port shown at `chrome://inspect/#remote-debugging` (Edge: `edge://inspect/#remote-debugging`) and pass it as `--port <n>` on every command. If the error says the browser on 9222 was launched with `--remote-debugging-port`, that port belongs to a separate instance, not the user's everyday browser. Use the same `--port` for `caffeinate`.
 - **On macOS** the usual cause is that the app you are running in (the terminal or IDE) has not been allowed to access data from other apps. Tell the user macOS may be showing a privacy prompt for it, and that approving it fixes the problem at the source.
-- **After a browser restart**, the first command over a port connection to a chrome://inspect server can fail with a WebSocket error while the old daemon exits. Rerun it once. The next attempt connects afresh and needs a new approval, so the approval-dialog steps above apply.
+- **After a browser restart**, the first command over a port connection to a chrome://inspect server can fail with a WebSocket error while the old daemon exits. Commands that auto-connect to the same port share that daemon, so they can see the same failure once. Rerun it once. The next attempt connects afresh and needs a new approval, so the approval-dialog steps above apply.
 
 ## Critical Gotchas
 

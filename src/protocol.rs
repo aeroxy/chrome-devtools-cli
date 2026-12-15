@@ -136,6 +136,62 @@ pub fn instance_key(ws_url: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Whether two resolved endpoints reach the same browser, so a command can use
+/// a daemon already attached to it instead of opening a second connection.
+///
+/// [`instance_key`] hashes the exact string, but auto-connect and `--port` (or
+/// the unreadable-profile fallback) name one Chrome by two URLs: with and
+/// without the session UUID from `DevToolsActivePort`. Keyed apart,
+/// `--port 9222` next to a caffeinated auto-connect daemon spawned a second
+/// daemon, and Chrome asked a human who was away to approve its connection.
+///
+/// Only local endpoints are compared by parts: same loopback port, and the same
+/// session when both name one. Two sessions on one port are a restarted
+/// browser, which must still get a fresh daemon. Anything else, `wss://`, other
+/// hosts, page endpoints, a query (Kitesurf's `?s=2` is a separate browser) or
+/// userinfo, matches only itself, so reuse of a remote daemon is unchanged.
+pub fn same_browser(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (local_browser_endpoint(a), local_browser_endpoint(b)) {
+        (Some((port_a, session_a)), Some((port_b, session_b))) => {
+            port_a == port_b
+                && (session_a.is_none() || session_b.is_none() || session_a == session_b)
+        }
+        _ => false,
+    }
+}
+
+/// Port and session UUID of `ws://<loopback>:<port>/devtools/browser[/<uuid>]`,
+/// or `None` for any endpoint that is not exactly that shape.
+fn local_browser_endpoint(url: &str) -> Option<(u16, Option<&str>)> {
+    let (authority, path) = url.strip_prefix("ws://")?.split_once('/')?;
+    if url.contains(['?', '#', '@']) {
+        return None;
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    // `parse` alone would take "+9222" as the same port as "9222".
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port.parse().ok().filter(|&p| p != 0)?;
+    let session = match path.strip_prefix("devtools/browser")? {
+        "" | "/" => None,
+        rest => {
+            let session = rest.strip_prefix('/')?;
+            if session.contains('/') {
+                return None;
+            }
+            Some(session)
+        }
+    };
+    Some((port, session))
+}
+
 /// Leading part shared by every daemon file belonging to this user.
 ///
 /// The naming scheme is the daemon registry: [`enumerate_instance_keys`]
@@ -336,6 +392,105 @@ mod tests {
         let before = "ws://127.0.0.1:9222/devtools/browser/session-one";
         let after = "ws://127.0.0.1:9222/devtools/browser/session-two";
         assert_ne!(instance_key(before), instance_key(after));
+    }
+
+    const ACTIVE_PORT_URL: &str =
+        "ws://127.0.0.1:9222/devtools/browser/5a2c0d1e-7f3b-4c2d-9e8f-0123456789ab";
+
+    /// Today's case: auto-connect read `DevToolsActivePort`, `--port 9222`
+    /// reached the chrome://inspect server without its UUID.
+    #[test]
+    fn the_inspect_port_and_the_active_port_file_name_one_browser() {
+        let bare = "ws://127.0.0.1:9222/devtools/browser";
+        assert!(same_browser(bare, ACTIVE_PORT_URL));
+        assert!(same_browser(ACTIVE_PORT_URL, bare));
+        assert!(same_browser(
+            "ws://127.0.0.1:9222/devtools/browser/",
+            ACTIVE_PORT_URL
+        ));
+    }
+
+    #[test]
+    fn localhost_and_the_loopback_address_name_one_browser() {
+        assert!(same_browser(
+            "ws://localhost:9222/devtools/browser",
+            ACTIVE_PORT_URL
+        ));
+        assert!(same_browser(
+            "ws://LocalHost:9222/devtools/browser/5a2c0d1e-7f3b-4c2d-9e8f-0123456789ab",
+            ACTIVE_PORT_URL
+        ));
+    }
+
+    /// Pins the same rule as `instance_key_distinguishes_browser_sessions_on_one_port`.
+    #[test]
+    fn restarted_sessions_on_one_port_stay_apart() {
+        assert!(!same_browser(
+            "ws://127.0.0.1:9222/devtools/browser/uuid-one",
+            "ws://127.0.0.1:9222/devtools/browser/uuid-two"
+        ));
+    }
+
+    #[test]
+    fn different_ports_are_different_browsers() {
+        assert!(!same_browser(
+            "ws://127.0.0.1:9222/devtools/browser",
+            "ws://127.0.0.1:50123/devtools/browser/headless-uuid"
+        ));
+        assert!(!same_browser(
+            "ws://127.0.0.1:9222/devtools/browser",
+            "ws://127.0.0.1:+9222/devtools/browser"
+        ));
+    }
+
+    #[test]
+    fn remote_query_page_and_userinfo_endpoints_only_match_themselves() {
+        let pairs = [
+            (
+                "wss://kitesurf.dev/devtools/browser",
+                "wss://kitesurf.dev/devtools/browser?s=2",
+            ),
+            (
+                "ws://127.0.0.1:9222/devtools/browser",
+                "ws://127.0.0.1:9222/devtools/browser?s=2",
+            ),
+            (
+                "ws://127.0.0.1:9222/devtools/browser",
+                "ws://127.0.0.1:9222/devtools/page/ABCDEF",
+            ),
+            (
+                "ws://127.0.0.1:9222/devtools/browser",
+                "ws://user:key@127.0.0.1:9222/devtools/browser",
+            ),
+            (
+                "ws://127.0.0.1:9222/devtools/browser",
+                "ws://192.168.1.5:9222/devtools/browser",
+            ),
+            (
+                "ws://127.0.0.1:9222/devtools/browser",
+                "wss://127.0.0.1:9222/devtools/browser",
+            ),
+            (
+                "ws://127.0.0.1:9222/devtools/browser",
+                "ws://127.0.0.1:9222/devtools/browser/uuid/extra",
+            ),
+        ];
+        for (a, b) in pairs {
+            assert!(!same_browser(a, b), "{a} vs {b}");
+            assert!(!same_browser(b, a), "{b} vs {a}");
+        }
+    }
+
+    /// Identity first, so a remote daemon is reused exactly as before.
+    #[test]
+    fn identical_endpoints_always_match() {
+        for url in [
+            ACTIVE_PORT_URL,
+            "wss://kitesurf.dev/devtools/browser?s=2",
+            "ws://user:key@example.test:9222/devtools/browser",
+        ] {
+            assert!(same_browser(url, url), "{url}");
+        }
     }
 
     #[test]

@@ -104,11 +104,10 @@ Override with `--user-data-dir`, `--browser` (chrome/edge), `--channel` (beta/ca
 
 Remote debugging can be on while the CLI still cannot read `DevToolsActivePort`, because the OS will not let it into the profile directory. On macOS this happens until the app running the CLI (your terminal or IDE) is allowed to access data from other apps: macOS shows a privacy prompt, and until it is approved every read fails with "Operation not permitted". Security software and file permissions can do the same.
 
-When that happens to the default profile, the CLI tries the `chrome://inspect` server on port 9222 instead, and prints a warning saying so when it connects there. If the server shown at `chrome://inspect/#remote-debugging` uses a different port, pass it with `--port` (or set `CHROME_PORT`). Connecting by port skips the profile directory, and the warning with it:
+When that happens to the default profile, the CLI tries the `chrome://inspect` server on port 9222 instead, and prints a warning saying so when it connects there. The warning is harmless, and later commands keep working the same way. If the server shown at `chrome://inspect/#remote-debugging` uses a different port, pass it with `--port` (or set `CHROME_PORT`):
 
 ```bash
-chrome-devtools --port 9222 list-pages
-export CHROME_PORT=9222   # later commands connect by port too
+chrome-devtools --port 9333 list-pages
 ```
 
 How `--port` and the fallback behave:
@@ -116,7 +115,7 @@ How `--port` and the fallback behave:
 - `--port` works with both kinds of local server. It first asks the port for `/json/version`. A browser launched with `--remote-debugging-port` answers with its browser endpoint, and the CLI uses that. The `chrome://inspect` server answers 404, and the CLI connects to `/devtools/browser`, which that server accepts without the per-session UUID stored in `DevToolsActivePort`.
 - The fallback only takes a `chrome://inspect` server. A browser launched with `--remote-debugging-port` on 9222 is a different instance, since Chrome ignores that flag on the default profile, so the fallback refuses it; pass `--port 9222` if it is the one you want.
 - An explicit `--user-data-dir` that cannot be read is an error, not a fallback: it usually names a separate instance, and 9222 would reach your everyday browser instead.
-- A daemon connected to the `chrome://inspect` server by port has no session UUID in its key. If the browser restarts while that daemon is alive, the next command fails with a WebSocket error and the daemon exits; the command after that connects afresh, and the browser asks for approval again.
+- A daemon connected to the `chrome://inspect` server by port has no session UUID in its key. If the browser restarts while that daemon is alive, the next command fails with a WebSocket error and the daemon exits; the command after that connects afresh, and the browser asks for approval again. Commands that auto-connect to the same port use that daemon too, so they see the same failure once after a restart.
 
 ### Microsoft Edge
 
@@ -315,7 +314,7 @@ Globs use `*` for any characters and `?` for exactly one. The latest matching mo
 
 On Unix, `kill-daemon` signals the targeted daemon with `SIGTERM`, removes its socket, info and PID files, and exits. It's a no-op when the target endpoint resolves but has no daemon attached. It is *not* a no-op when the endpoint cannot be resolved at all — a scoped kill needs an endpoint to identify its daemon, so if `DevToolsActivePort` is missing (the browser has already exited, say) it fails and says so; use `--all` there, which needs no endpoint. Prefer this over `pkill -f __daemon__` — the process name is shared by legitimate Chrome children processes. On Windows it is not supported: it prints that and exits without signalling anything or removing any files (see **Kill (Windows)** below).
 
-`caffeinate` checks the daemon's browser connection every 10 seconds and runs until you stop it (Ctrl-C). Each check also restarts the daemon's idle timer, so an approved connection stays open with no fixed end, and the daemon already running needs no restart (unlike a new `DAEMON_IDLE_TIMEOUT_SECS`). When the connection is lost, it exits with an error that says "Lost the connection to <browser>": exit code 9, or 6 if the daemon had already exited (stopped with `kill-daemon`, say). It never reconnects on its own, because a new connection can put the approval prompt back up with nobody there to answer it; only its first check starts a daemon, if none is running. Pass it the same `--browser`/`--user-data-dir`/`--port` flags as your other commands, since it keeps only that endpoint's daemon alive. It does not keep the computer awake, and a sleep can drop the connection.
+`caffeinate` checks the daemon's browser connection every 10 seconds and runs until you stop it (Ctrl-C). Each check also restarts the daemon's idle timer, so an approved connection stays open with no fixed end, and the daemon already running needs no restart (unlike a new `DAEMON_IDLE_TIMEOUT_SECS`). When the connection is lost, it exits with an error that says "Lost the connection to <browser>": exit code 9, or 6 if the daemon had already exited (stopped with `kill-daemon`, say). It never reconnects on its own, because a new connection can put the approval prompt back up with nobody there to answer it; only its first check starts a daemon, if none is running. Pass it the same browser-selection flags as the command that started the daemon (none for your everyday browser). It keeps only that browser's daemon alive, and while it runs, every command for that browser uses it. It does not keep the computer awake, and a sleep can drop the connection.
 
 ## Global options
 
@@ -339,7 +338,7 @@ Global `--block-url` and `--unblock-url` update the **active tab's** block list 
 
 ## Daemon details
 
-- **Instance identity**: one daemon per browser endpoint. The socket/PID/info filenames carry a 16-hex-digit key derived from the resolved `ws://` URL, so Chrome, Edge, every channel and every headless instance get a daemon of their own, and a command aimed at one browser can never be served by a daemon attached to another. The URL's browser GUID changes on every browser launch, so a restarted browser gets a fresh daemon instead of inheriting a dead connection; the orphan exits on its idle timeout.
+- **Instance identity**: one daemon per browser endpoint. The socket/PID/info filenames carry a 16-hex-digit key derived from the resolved `ws://` URL, so Chrome, Edge, every channel and every headless instance get a daemon of their own, and a command aimed at one browser can never be served by a daemon attached to another. The URL's browser GUID changes on every browser launch, so a restarted browser gets a fresh daemon instead of inheriting a dead connection; the orphan exits on its idle timeout. Before it starts a daemon, a command looks for a running one already attached to the same local browser: an endpoint on the same loopback port, with the same session UUID when both have one, counts as the same browser. So `--port 9222` and auto-connect share the daemon `caffeinate` keeps alive instead of asking for a second approval. Remote (`wss://`) endpoints, and endpoints with a query string, only ever match themselves.
 - **Endpoint (Unix)**: socket at `$TMPDIR/chrome-devtools-daemon-<uid>-<key>.sock` (uid-suffixed so users on a shared machine don't collide)
 - **Endpoint (Windows)**: loopback TCP listener; its address is written to `%TEMP%\chrome-devtools-daemon-<key>.addr` (`%TEMP%` is already per-user, so there is no uid suffix — but the instance key is still present, since one daemon per endpoint applies on every platform)
 - **PID file**: `$TMPDIR/chrome-devtools-daemon-<uid>-<key>.pid` (Windows: `%TEMP%\chrome-devtools-daemon-<key>.pid`)
