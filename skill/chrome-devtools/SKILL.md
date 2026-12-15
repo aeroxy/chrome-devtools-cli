@@ -757,7 +757,7 @@ fronting the user's real, signed-in session.
 
 **One daemon per browser endpoint.** A daemon is identified by the endpoint it
 is attached to.
-Endpoints that name the same local browser, such as the chrome://inspect port with and without its session UUID, share one daemon: a command uses a running daemon for that browser before it starts a new one.
+On macOS and Linux, endpoints that name the same local browser, such as the chrome://inspect port with and without its session UUID, share one daemon: a command uses a running daemon for that browser before it starts a new one. On Windows only identical endpoints do.
 So the user's Chrome, the user's Edge, and each headless
 instance each get their own — you can drive them concurrently, and a command
 can never be answered by a daemon attached to a different browser. Two
@@ -1086,7 +1086,7 @@ connection whatever the timeout.
 
 **To keep an approved connection open for the rest of a session** (the user
 asks for it, or agrees when you suggest it), run `chrome-devtools caffeinate`
-in the background, with the same connection flags as the command that started the daemon (none for the user's everyday browser). While it runs, every command for that browser reuses its daemon: never start a second `caffeinate` for the same browser, and never add connection flags to get a connection of your own.
+in the background, with the same connection flags as the command that started the daemon (none for the user's everyday browser). While it runs, every command for that browser reuses its daemon (on Windows, every command with the same flags): never start a second `caffeinate` for the same browser, and never add connection flags to get a connection of your own.
 It never returns while the connection is fine: it checks
 it every 10 seconds, which also stops the running daemon from timing out, with
 no restart needed. It exits only when the connection is lost, with an error
@@ -1111,7 +1111,7 @@ This means the CLI was not allowed into the browser's profile directory. It does
 - **Default profile:** the CLI has already tried the chrome://inspect server on port 9222, and the warning means it connected there. If the command succeeded, carry on with the same commands and ignore the warning; do not add `--port 9222` to silence it. It cannot tell Chrome's chrome://inspect server from Edge's, so if the pages you see are not the ones you expected (under `--browser edge`, say), ask the user for the right port.
 - **Fallback cannot connect, or the error came from an explicit `--user-data-dir`:** ask the user for the port shown at `chrome://inspect/#remote-debugging` (Edge: `edge://inspect/#remote-debugging`) and pass it as `--port <n>` on every command. If the error says the browser on 9222 was launched with `--remote-debugging-port`, that port belongs to a separate instance, not the user's everyday browser. Use the same `--port` for `caffeinate`.
 - **On macOS** the usual cause is that the app you are running in (the terminal or IDE) has not been allowed to access data from other apps. Tell the user macOS may be showing a privacy prompt for it, and that approving it fixes the problem at the source.
-- **After a browser restart**, the first command over a port connection to a chrome://inspect server can fail with a WebSocket error while the old daemon exits. Commands that auto-connect to the same port share that daemon, so they can see the same failure once. Rerun it once. The next attempt connects afresh and needs a new approval, so the approval-dialog steps above apply.
+- **After a browser restart**, the first command over a port connection to a chrome://inspect server can fail with a WebSocket error while the old daemon exits. On macOS and Linux, commands that auto-connect to the same port share that daemon, so they can see the same failure once. Rerun it once. The next attempt connects afresh and needs a new approval, so the approval-dialog steps above apply.
 
 ## Critical Gotchas
 
