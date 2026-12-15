@@ -222,8 +222,10 @@ fn chrome_port_variable_uses_the_auto_connect_daemon() {
     assert_eq!(pid_files(dir.path()), 1, "a second daemon was started");
 }
 
+/// `localhost` can reach `::1`, where another browser may listen on the same
+/// port number, so it never borrows the daemon of a `127.0.0.1` endpoint.
 #[test]
-fn localhost_endpoint_without_uuid_uses_the_auto_connect_daemon() {
+fn localhost_endpoint_is_not_sent_to_a_loopback_daemon() {
     let dir = registry();
     let port = closed_port();
     let daemon = format!("ws://127.0.0.1:{port}/devtools/browser/test-uuid");
@@ -231,9 +233,8 @@ fn localhost_endpoint_without_uuid_uses_the_auto_connect_daemon() {
 
     let endpoint = format!("ws://localhost:{port}/devtools/browser");
     let out = run(dir.path(), &["--ws-endpoint", &endpoint, "list-pages"], &[]);
-    assert!(served(&out), "{}", describe(&out));
-    assert_eq!(received.lock().unwrap().len(), 1);
-    assert_eq!(pid_files(dir.path()), 1, "a second daemon was started");
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert!(received.lock().unwrap().is_empty(), "{}", describe(&out));
 }
 
 /// The other side of the split: a terminal that could not read the profile

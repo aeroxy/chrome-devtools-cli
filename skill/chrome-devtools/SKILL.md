@@ -758,6 +758,7 @@ fronting the user's real, signed-in session.
 **One daemon per browser endpoint.** A daemon is identified by the endpoint it
 is attached to.
 On macOS and Linux, endpoints that name the same local browser, such as the chrome://inspect port with and without its session UUID, share one daemon: a command uses a running daemon for that browser before it starts a new one. On Windows only identical endpoints do.
+`localhost` never counts as `127.0.0.1` here: it can resolve to `::1`, where a different browser may listen on the same port number, so a `ws://localhost:<port>` endpoint gets a daemon of its own, and its own approval. Write `127.0.0.1` when you spell out a local endpoint.
 So the user's Chrome, the user's Edge, and each headless
 instance each get their own — you can drive them concurrently, and a command
 can never be answered by a daemon attached to a different browser. Two
