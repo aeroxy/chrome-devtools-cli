@@ -58,7 +58,11 @@ async fn watch_workers(
                             "Failed to enable {domain} for service worker {}: {e}",
                             target.url
                         ));
-                        let _ = client.detach_from_target(&session_id).await;
+                        if let Err(e) = client.detach_from_target(&session_id).await {
+                            if is_connection_lost(&e) {
+                                return Err(e);
+                            }
+                        }
                     }
                 }
             }
@@ -335,6 +339,15 @@ mod tests {
             let result = result.unwrap();
             assert_eq!(result.output, "[abc] [log] hi\n");
             assert_eq!(result.connection_lost, lost, "{hangs_up_on}");
+
+            let mut client = browser_with_a_worker(hangs_up_on).await;
+            let headers = Headers {
+                request: false,
+                response: false,
+            };
+            let result =
+                collect_sw_network(&mut client, 50, None, &[], headers, OutputFormat::Json).await;
+            assert_eq!(result.unwrap().connection_lost, lost, "{hangs_up_on}");
         }
     }
 
