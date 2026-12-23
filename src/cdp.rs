@@ -199,6 +199,8 @@ pub struct CdpClient {
     pub events: std::collections::VecDeque<Value>,
     /// How the page moved since `events` was last cleared.
     moved: Moved,
+    /// Target of the page the running command is on, by [`Self::resolve_page`].
+    page: Option<String>,
     /// Messages already taken off the socket that `read_text` must return
     /// before reading more, oldest first. [`CdpClient::ping`] and queued
     /// dialog transitions fill it.
@@ -576,6 +578,7 @@ impl CdpClient {
             input_sent: false,
             events: std::collections::VecDeque::new(),
             moved: Moved::default(),
+            page: None,
             unread: std::collections::VecDeque::new(),
             deferred_replies: std::collections::VecDeque::new(),
             persistent_session: None,
@@ -609,15 +612,22 @@ impl CdpClient {
     /// Keep track of how the page moves. `push_event` does this for every
     /// event it buffers; whoever takes one straight off the socket or out of
     /// the buffer calls it too.
+    ///
+    /// Frames inside the page, and other tabs, move on their own. The page's
+    /// main frame has its target's ID (verified on Chrome 159, 161 and 162,
+    /// across sites too).
     pub(crate) fn note_navigation(&mut self, event: &Value) {
         let params = &event["params"];
+        let on_page = |frame: &Value| frame.is_string() && frame.as_str() == self.page.as_deref();
         match event["method"].as_str() {
             // Whatever the new document's scripts do to the URL next, the
             // page that was there is gone.
-            Some("Page.frameNavigated") if params["frame"]["parentId"].is_null() => {
+            Some("Page.frameNavigated") if on_page(&params["frame"]["id"]) => {
                 self.moved = Moved::NewDocument;
             }
-            Some("Page.navigatedWithinDocument") if self.moved != Moved::NewDocument => {
+            Some("Page.navigatedWithinDocument")
+                if on_page(&params["frameId"]) && self.moved != Moved::NewDocument =>
+            {
                 self.moved = Moved::Within(params["url"].as_str().unwrap_or_default().into());
             }
             _ => {}
@@ -2275,26 +2285,21 @@ impl CdpClient {
         target: Option<&str>,
         page: Option<usize>,
     ) -> Result<TargetInfo> {
-        let pages = self.get_page_targets().await?;
-
-        if let Some(tid) = target {
-            if friendly::is_friendly(tid) {
-                return pages
-                    .into_iter()
-                    .find(|p| friendly::to_friendly(&p.target_id) == tid)
-                    .ok_or_else(|| anyhow!("No page matching '{tid}'"));
-            }
-            return pages
-                .into_iter()
-                .find(|p| p.target_id == tid)
-                .ok_or_else(|| anyhow!("No page with target ID: {tid}"));
-        }
-
-        let idx = page.unwrap_or(0);
-        pages
-            .into_iter()
-            .nth(idx)
-            .ok_or_else(|| anyhow!("No page at index {idx}"))
+        let mut pages = self.get_page_targets().await?.into_iter();
+        let page = match (target, page.unwrap_or(0)) {
+            (Some(name), _) if friendly::is_friendly(name) => pages
+                .find(|p| friendly::to_friendly(&p.target_id) == name)
+                .ok_or_else(|| anyhow!("No page matching '{name}'")),
+            (Some(id), _) => pages
+                .find(|p| p.target_id == id)
+                .ok_or_else(|| anyhow!("No page with target ID: {id}")),
+            (None, idx) => pages
+                .nth(idx)
+                .ok_or_else(|| anyhow!("No page at index {idx}")),
+        }?;
+        self.page = Some(page.target_id.clone());
+        self.moved = Moved::default();
+        Ok(page)
     }
 }
 
@@ -2469,6 +2474,13 @@ fn page_error_notes<'a>(events: impl Iterator<Item = &'a Value>) -> Vec<String> 
         ));
     }
     notes
+}
+
+/// Whether `CdpClient` raised this because Chrome's WebSocket is gone. Checked
+/// by type, never text: page-supplied messages can mention a WebSocket, and
+/// `downcast_ref` also sees through context that commands add on the way up.
+pub(crate) fn is_connection_lost(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ConnectionLost>().is_some()
 }
 
 /// A failure of the connection or of the page as a whole, as opposed to one
@@ -2969,23 +2981,32 @@ mod tests {
     #[tokio::test]
     async fn a_move_within_the_document_is_told_from_a_load() {
         let (mut client, _chrome) = fake_chrome(|_| (std::time::Duration::ZERO, vec![])).await;
-        let within = |url: &str| json!({"method": "Page.navigatedWithinDocument", "params": {"frameId": "F", "url": url}});
+        client.page = Some("F".into());
+        let within = |frame: &str, url: &str| {
+            json!({
+                "method": "Page.navigatedWithinDocument",
+                "params": {"frameId": frame, "url": url}
+            })
+        };
         let loaded =
             |frame: Value| json!({"method": "Page.frameNavigated", "params": {"frame": frame}});
 
-        client.push_event(within("https://a.test/#two"));
+        client.push_event(within("F", "https://a.test/#two"));
+        // Neither a frame inside the page nor another tab moves it.
+        client.push_event(within("ad", "https://a.test/ad#1"));
         client.push_event(loaded(json!({"id": "ad", "parentId": "F"})));
+        client.push_event(loaded(json!({"id": "other tab"})));
         assert!(client.moved_within_document("https://a.test/#two"));
         assert!(!client.moved_within_document("https://a.test/other"));
 
         // The router of a page just loaded rewrites the URL.
         client.push_event(loaded(json!({"id": "F"})));
-        client.push_event(within("https://a.test/#two"));
+        client.push_event(within("F", "https://a.test/#two"));
         assert!(!client.moved_within_document("https://a.test/#two"));
 
         // The next action starts over.
         client.clear_events();
-        client.push_event(within("https://a.test/#two"));
+        client.push_event(within("F", "https://a.test/#two"));
         assert!(client.moved_within_document("https://a.test/#two"));
     }
 

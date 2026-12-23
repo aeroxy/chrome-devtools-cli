@@ -6,7 +6,7 @@ use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 
-use crate::cdp::{CdpClient, ConnectionLost};
+use crate::cdp::{is_connection_lost, CdpClient};
 use crate::commands::executor;
 use crate::error::ErrorCode;
 use crate::protocol::*;
@@ -690,13 +690,6 @@ fn with_version(mut response: DaemonResponse) -> DaemonResponse {
     response
 }
 
-/// Whether `CdpClient` raised this because Chrome's WebSocket is gone. Checked
-/// by type, never text: page-supplied messages can mention a WebSocket, and
-/// `downcast_ref` also sees through context that commands add on the way up.
-fn is_connection_lost(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ConnectionLost>().is_some()
-}
-
 /// Run one request. The flag says it failed because Chrome's connection is
 /// gone, which the daemon exits on.
 async fn handle_request(client: &mut CdpClient, req: &DaemonRequest) -> (DaemonResponse, bool) {
@@ -911,9 +904,10 @@ mod tests {
         assert!(!is_connection_lost(&page_error));
 
         // Commands add context on the way up, which moves any label off the start.
-        let wrapped = anyhow::Error::new(ConnectionLost("WebSocket error: reset".into()))
-            .context("Failed to capture screenshot via CDP")
-            .context("while running screenshot");
+        let wrapped =
+            anyhow::Error::new(crate::cdp::ConnectionLost("WebSocket error: reset".into()))
+                .context("Failed to capture screenshot via CDP")
+                .context("while running screenshot");
         assert!(is_connection_lost(&wrapped));
     }
 

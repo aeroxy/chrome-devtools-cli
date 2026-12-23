@@ -3,7 +3,7 @@ use serde_json::json;
 use std::fmt::Write;
 
 use super::network::{self, Headers};
-use crate::cdp::{CdpClient, TargetInfo};
+use crate::cdp::{is_connection_lost, CdpClient, TargetInfo};
 use crate::format::{format_structured, OutputFormat};
 use crate::result::CommandResult;
 
@@ -16,6 +16,8 @@ struct Watched {
     /// Workers that could not be watched.
     warnings: Vec<String>,
     events: Vec<serde_json::Value>,
+    /// The connection went down after the events were in.
+    connection_lost: bool,
 }
 
 /// Turn on `domain` for every running extension service worker, or those of
@@ -49,6 +51,8 @@ async fn watch_workers(
                     .await
                 {
                     Ok(_) => workers.push((target, session_id)),
+                    // Not a worker's failure: the daemon has to hear of it.
+                    Err(e) if is_connection_lost(&e) => return Err(e),
                     Err(e) => {
                         warnings.push(format!(
                             "Failed to enable {domain} for service worker {}: {e}",
@@ -58,6 +62,7 @@ async fn watch_workers(
                     }
                 }
             }
+            Err(e) if is_connection_lost(&e) => return Err(e),
             Err(e) => {
                 warnings.push(format!(
                     "Failed to attach to service worker {}: {e}",
@@ -78,14 +83,20 @@ async fn watch_workers(
     // read_events_for returns an error only when the connection is lost, so
     // skip cleanup writes on a dead socket instead of stalling on them.
     let events = client.read_events_for(duration_ms, true).await?;
+    let mut connection_lost = false;
     for (_, session_id) in &workers {
         // Ends the domain with it.
-        let _ = client.detach_from_target(session_id).await;
+        let detached = client.detach_from_target(session_id).await;
+        connection_lost = detached.is_err_and(|e| is_connection_lost(&e));
+        if connection_lost {
+            break;
+        }
     }
     Ok(Ok(Watched {
         workers,
         warnings,
         events,
+        connection_lost,
     }))
 }
 
@@ -140,14 +151,17 @@ pub async fn collect_sw_network(
         }
         requests.extend(made);
     }
-    if !format.is_text() {
-        return structured("requests", &requests, &watched.warnings, format);
-    }
-    if requests.is_empty() {
-        text.push_str("No service worker requests collected.");
-    }
-    let mut result = CommandResult::output(text.trim_end());
-    result.notes = watched.warnings;
+    let mut result = if format.is_text() {
+        if requests.is_empty() {
+            text.push_str("No service worker requests collected.");
+        }
+        let mut result = CommandResult::output(text.trim_end());
+        result.notes = watched.warnings;
+        result
+    } else {
+        structured("requests", &requests, &watched.warnings, format)?
+    };
+    result.connection_lost = watched.connection_lost;
     Ok(result)
 }
 
@@ -162,6 +176,7 @@ pub async fn collect_sw_logs(
         workers: sessions,
         warnings,
         events,
+        connection_lost,
     } = match watch_workers(client, "Runtime", duration_ms, extension_id).await? {
         Ok(watched) => watched,
         Err(why) => return nothing_watched(&why, "messages", format),
@@ -211,15 +226,16 @@ pub async fn collect_sw_logs(
         }
     }
 
-    if format.is_text() {
-        if messages.is_empty() {
-            let mut out = "No service worker logs collected.".to_string();
-            if !warnings.is_empty() {
-                out.push_str("\n\nWarnings:\n  ");
-                out.push_str(&warnings.join("\n  "));
-            }
-            return Ok(CommandResult::output(out));
+    let mut result = if !format.is_text() {
+        structured("messages", &messages, &warnings, format)?
+    } else if messages.is_empty() {
+        let mut out = "No service worker logs collected.".to_string();
+        if !warnings.is_empty() {
+            out.push_str("\n\nWarnings:\n  ");
+            out.push_str(&warnings.join("\n  "));
         }
+        CommandResult::output(out)
+    } else {
         let mut out = String::new();
         if !warnings.is_empty() {
             writeln!(out, "Warnings:\n  {}\n", warnings.join("\n  ")).unwrap();
@@ -230,10 +246,10 @@ pub async fn collect_sw_logs(
             let text = msg["text"].as_str().unwrap_or("");
             writeln!(out, "[{ext_id}] [{msg_type}] {text}").unwrap();
         }
-        Ok(CommandResult::output(out))
-    } else {
-        structured("messages", &messages, &warnings, format)
-    }
+        CommandResult::output(out)
+    };
+    result.connection_lost = connection_lost;
+    Ok(result)
 }
 
 /// The `--json` / `--toon` answer. Every outcome uses it, so stdout always
@@ -257,6 +273,70 @@ fn extract_extension_id(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    /// A browser with one extension worker that logs "hi" once watched. It
+    /// hangs up instead of answering `hangs_up_on`.
+    async fn browser_with_a_worker(hangs_up_on: &'static str) -> CdpClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let call: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let method = call["method"].as_str().unwrap();
+                if method == hangs_up_on {
+                    return;
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{
+                        "targetId": "W", "type": "service_worker",
+                        "url": "chrome-extension://abc/sw.js",
+                    }]}),
+                    "Target.attachToTarget" => json!({"sessionId": "S"}),
+                    _ => json!({}),
+                };
+                let mut messages = vec![
+                    json!({"id": call["id"], "sessionId": call["sessionId"], "result": result}),
+                ];
+                if method == "Runtime.enable" {
+                    messages.push(json!({
+                        "method": "Runtime.consoleAPICalled", "sessionId": "S",
+                        "params": {"type": "log", "args": [{"type": "string", "value": "hi"}]},
+                    }));
+                }
+                for message in messages {
+                    ws.send(Message::Text(message.to_string())).await.unwrap();
+                }
+            }
+        });
+        CdpClient::connect(&format!("ws://{addr}"), "Chrome")
+            .await
+            .unwrap()
+    }
+
+    /// The daemon has to hear that its connection is gone, or the next command
+    /// fails on it. What was collected before that is still worth having.
+    #[tokio::test]
+    async fn a_connection_lost_while_watching_workers_is_reported() {
+        for hangs_up_on in ["Target.attachToTarget", "Runtime.enable"] {
+            let mut client = browser_with_a_worker(hangs_up_on).await;
+            let result = collect_sw_logs(&mut client, 50, None, OutputFormat::Text).await;
+            assert!(
+                result.is_err_and(|e| is_connection_lost(&e)),
+                "{hangs_up_on}"
+            );
+        }
+        for (hangs_up_on, lost) in [("Target.detachFromTarget", true), ("nothing", false)] {
+            let mut client = browser_with_a_worker(hangs_up_on).await;
+            let result = collect_sw_logs(&mut client, 50, None, OutputFormat::Text).await;
+            let result = result.unwrap();
+            assert_eq!(result.output, "[abc] [log] hi\n");
+            assert_eq!(result.connection_lost, lost, "{hangs_up_on}");
+        }
+    }
 
     #[test]
     fn extract_extension_id_with_path() {

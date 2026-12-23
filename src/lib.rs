@@ -2978,7 +2978,8 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
     }
 
     if target.unloaded {
-        commands::pages::load_unloaded(&mut client, &target_id).await?;
+        let leaving = matches!(&cli.command, Commands::Navigate { url: Some(_), .. });
+        commands::pages::load_unloaded(&mut client, &target_id, leaving).await?;
     }
     let session_id = client.attach_to_target(&target_id).await?;
 

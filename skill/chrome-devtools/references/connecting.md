@@ -222,7 +222,9 @@ Chrome when their dialog is sitting in Edge sends them to the wrong window.
 \<browser\>" or "Timed out ... connecting to \<browser\>"** — that is
 `Failed to connect to Chrome` by default, `Failed to connect to Microsoft Edge`
 under `--browser edge`:
-1. Retry **at most once** (the human may have already approved it just now).
+1. Retry **at most once**, with `list-pages` (the human may have already approved
+   it just now). A command that acts on the page may have reached it before the
+   failure, so check before you repeat it.
 2. If it fails again, **STOP.** Do not keep retrying — the human is very likely
    away from the keyboard and no amount of retrying will approve the dialog for
    them.

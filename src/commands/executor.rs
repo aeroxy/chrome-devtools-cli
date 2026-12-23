@@ -371,7 +371,8 @@ pub async fn execute_command(client: &mut CdpClient, req: &DaemonRequest) -> Res
     // An unloaded page answers nothing, setup calls included, or answers from
     // an empty stand-in document.
     if target.unloaded {
-        commands::pages::load_unloaded(client, &target_id).await?;
+        let leaving = cmd == "navigate" && args["url"].is_string();
+        commands::pages::load_unloaded(client, &target_id, leaving).await?;
     }
 
     // Maintain a persistent CDP session for continuous event collection
@@ -2002,6 +2003,41 @@ mod tests {
         assert!(position("Page.reload") < position("Network.enable"));
         let reloads = calls.iter().filter(|c| c.starts_with("Page.reload"));
         assert_eq!(reloads.count(), 1, "{calls:?}");
+    }
+
+    /// Going to another URL needs the unloaded page to answer, not to finish
+    /// loading: one that never does must not keep the tab from leaving it.
+    #[tokio::test]
+    async fn an_unloaded_page_that_never_finishes_loading_can_be_left() {
+        let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mut client, browser) = fake_browser(move |method, params| match method {
+            "Target.getTargets" => reply(json!({"targetInfos": [
+                {"targetId": "T2", "type": "page", "url": "https://a.test/"},
+                {"targetId": "B2", "type": "tab", "subtype": "unloaded", "url": "https://a.test/"},
+            ]})),
+            "Page.navigate" => {
+                gone.store(true, std::sync::atomic::Ordering::Relaxed);
+                reply(json!({"frameId": "T2"}))
+            }
+            "Runtime.evaluate" if params["expression"] == "document.readyState" => {
+                value(match gone.load(std::sync::atomic::Ordering::Relaxed) {
+                    true => "complete",
+                    false => "loading",
+                })
+            }
+            _ => usual(method, params),
+        })
+        .await;
+        let away = request("navigate", json!({"url": "https://b.test/"}));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            execute_command(&mut client, &away),
+        );
+        let result = result.await.expect("waited for the old page").unwrap();
+        assert_eq!(result.navigated_to.as_deref(), Some("https://b.test/"));
+        let calls = calls_made(client, browser).await;
+        let position = |call: &str| calls.iter().position(|c| c.starts_with(call)).unwrap();
+        assert!(position("Page.reload") < position("Page.navigate"));
     }
 
     /// Rules set on a tab before the browser unloaded it hold for the page's
