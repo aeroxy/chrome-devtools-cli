@@ -229,12 +229,15 @@ pub(crate) async fn load_unloaded(client: &mut CdpClient, target_id: &str) -> Re
         super::navigate::wait_for_load(client, &session, limit, None).await
     }
     .await;
+    let lost = |e: &anyhow::Error| e.downcast_ref::<crate::cdp::ConnectionLost>().is_some();
     // Nothing can be written to a connection that is gone.
-    let lost = loaded
-        .as_ref()
-        .is_err_and(|e| e.downcast_ref::<crate::cdp::ConnectionLost>().is_some());
-    if !lost {
-        client.detach_from_target(&session).await?;
+    if !loaded.as_ref().is_err_and(lost) {
+        let detached = client.detach_from_target(&session).await;
+        // Why the page didn't load matters more than an untidy session, but
+        // not more than a connection the daemon has to give up.
+        if loaded.is_ok() || detached.as_ref().is_err_and(lost) {
+            detached?;
+        }
     }
     loaded.context("The browser had unloaded this tab, and loading its page again failed")
 }
