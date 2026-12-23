@@ -1113,7 +1113,8 @@ impl CdpClient {
     /// for as long as the daemon stays on its tab. Nothing here uses those
     /// handles: the buffered events print from their previews. One release
     /// covers all of them, and nobody waits for its reply, so it costs a
-    /// single write after commands that saw such a message.
+    /// single write after commands that saw such a message. The command's
+    /// answer waits for that write, so it gets a setup call's limit.
     ///
     /// V8 files them all in the group "console", per session, so a DevTools
     /// window open on the page keeps its own.
@@ -1122,10 +1123,11 @@ impl CdpClient {
             return Ok(());
         }
         if let Some(session) = self.persistent_session.clone() {
-            self.send_raw_no_wait(
+            self.send_raw_no_wait_within(
                 Some(&session),
                 "Runtime.releaseObjectGroup",
                 json!({"objectGroup": "console"}),
+                SETUP_CALL_TIMEOUT,
             )
             .await?;
         }
