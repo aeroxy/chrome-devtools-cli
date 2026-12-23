@@ -42,7 +42,7 @@ Inspired by [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devto
 
 99% of the time the browser being controlled is the user's own Chrome with their own credentials, so there is no need for a full headless browser stack like Puppeteer or Playwright, and no need for the MCP overhead.
 
-This is a lightweight Rust binary that talks directly to Chrome's DevTools Protocol. One command in, one result out. No separate browser process, no credential handoff, no heavyweight runtime. The agent skill for this tool is a single `SKILL.md` file — the entire context overhead is this documentation.
+This is a lightweight Rust binary that talks directly to Chrome's DevTools Protocol. One command in, one result out. No separate browser process, no credential handoff, no heavyweight runtime. The agent skill for this tool is a short `SKILL.md` plus one reference file per topic, read only when a task needs it — that documentation is the entire context overhead.
 
 ## Architecture
 
@@ -201,7 +201,9 @@ You can also use `--page <index>` for quick one-offs, or pass the raw hex target
 | `new-page <url> --background` | Open new tab without bringing it to the front (the tab the user is looking at keeps focus) |
 | `close-page <index>` | Close tab by index |
 | `select-page <index>` | Bring tab to front |
-| `list-pages` | List all open tabs |
+| `list-pages` | List all open tabs; `[unloaded]` marks one whose page Chrome freed or hasn't opened yet (Chrome 161+) |
+
+A command aimed at an unloaded tab loads its page first, in the background, and says so on stderr. When a command changes the URL without loading a page (a `#hash` link, `pushState`), its `[navigated to: <url>]` line ends with `(same document)`.
 
 `navigate` and `new-page` accept atomic emulation flags (`--viewport`, `--mobile`, `--device-scale-factor`, `--geolocation`, `--accuracy`) and `--extra-headers` for custom HTTP headers, so you can navigate and emulate in a single call.
 
@@ -229,8 +231,8 @@ For `compare-heapsnapshots`, both captures must come from the same uninterrupted
 
 | Command | Description |
 |---------|-------------|
-| `click <selector>` | Click element by CSS selector (fails, naming it, when another element covers it) |
-| `click-at <x> <y>` | Click at specific coordinates |
+| `click <selector> [--button left\|right\|middle]` | Click element by CSS selector (fails, naming it, when another element covers it) |
+| `click-at <x> <y> [--button left\|right\|middle]` | Click at specific coordinates |
 | `fill <selector> <value>` | Fill input field, dropdown (`<select>`), or toggle checkbox/radio (`"true"`/`"false"`). On a file input, the value is a local file path (relative to where you run the CLI), and that file is selected on the input as if picked in the file dialog, one per call |
 | `type-text <text> [--submit-key <key>]` | Type into focused element (optionally press key after) |
 | `press-key <key>` | Press key (e.g. `Enter`, `Control+A`) |
@@ -258,11 +260,12 @@ These commands ask the page through WebMCP first (`document.modelContext.getTool
 | `emulate --block-url <pattern>` | Block URL pattern on subsequent requests (glob; per-tab) |
 | `emulate --unblock-url <pattern>` | Un-block a previously blocked pattern |
 | `emulate --clear-blocks` | Clear all blocked URL patterns |
-| `emulate --clear-all` | Clear all overrides (viewport, geolocation, CSS media, blocks) |
+| `emulate --show-clicks` / `--hide-clicks` | Draw a ripple on the page wherever the CLI clicks, for someone watching or a recording (per-tab, off by default) |
+| `emulate --clear-all` | Clear all overrides (viewport, geolocation, CSS media, blocks, shown clicks) |
 | `configure-webauthn` | Add a virtual WebAuthn authenticator (ctap2, internal, passkey-capable) so `navigator.credentials.create()`/`get()` work without a device; again with no flags shows it and its credentials |
 | `configure-webauthn --protocol u2f --transport usb` | Choose the authenticator (`--protocol ctap2\|u2f`, `--transport internal\|usb\|nfc\|ble\|hybrid`, `--has-resident-key true\|false`, `--has-user-verification true\|false`, `--is-user-verified true\|false`); u2f can't use hybrid, resident keys or user verification |
 | `configure-webauthn --remove` | Remove the virtual authenticator |
-| `wait-for <text> [--timeout ms]` | Wait for text to appear (default 30s) |
+| `wait-for <text> [--timeout ms]` | Wait for text to appear, however it is broken into lines (default 30s) |
 
 `emulate` with no flags shows the active tab's overrides. Viewport, geolocation, CSS media, and URL blocks are all **per-tab** — each page keeps its own. They persist across navigation within that tab and do **not** leak to other tabs, so you can hold (say) a mobile viewport with images blocked on one tab and a desktop baseline on another at the same time. They persist until you clear them (`--clear-viewport`, `--clear-geolocation`, `--clear-media`, `--clear-blocks`, or `--clear-all`), the tab closes, or the daemon exits. `--media-feature` values add to the ones already set (setting a feature again replaces its value), and unknown names or values are rejected before anything is applied, because Chrome would accept and ignore them. CSS media needs the daemon's session for the tab: without the daemon, or when it could not attach, `--media` and `--media-feature` fail rather than set an override that ends with the command. When it could not attach, the tab's saved media override is shown as not applied, and `--clear-media` still clears it.
 
@@ -288,6 +291,7 @@ The daemon keeps a persistent CDP session on the active page that continuously c
 | `network --request-headers --response-headers` | Also show each request's headers (`>` lines) and each response's (`<` lines): what went over the wire, `Cookie` and `Set-Cookie` included, when Chrome reports it, else what the page sees; one set per redirect hop; `requestHeaders` / `responseHeaders` in `--json` |
 | `sw-logs [--duration 2000]` | Collect console logs from extension service workers (2 s default) |
 | `sw-logs --extension-id <id>` | Filter service-worker logs to one extension |
+| `sw-network [--duration 3000] [--extension-id <id>] [--type <type>]... [--request-headers] [--response-headers]` | Collect the network requests extension service workers make (3 s default) |
 
 A drain without a `--duration` returns instantly. Adding `--duration N` switches the command to *live mode* and blocks for `N` ms.
 
@@ -346,6 +350,8 @@ Global `--block-url` and `--unblock-url` update the **active tab's** block list 
 - **Lock file**: `$TMPDIR/chrome-devtools-daemon-<uid>.lock` (Windows: `%TEMP%\chrome-devtools-daemon.lock`) — **not** keyed per instance: one lock covers all of them, because it only serializes the brief write-pid-then-bind window, while a per-instance lock would accumulate a never-removed file per browser session. Serializes daemon startup/cleanup; intentionally never removed automatically. Locks bind to the inode, not the name: deleting the file while any daemon process is still starting, running, or shutting down lets a new process lock a fresh replacement inode and bypass the serialization entirely. Only delete it once no daemon process exists at all — and there's rarely a reason to, since a leftover lock file is harmless.
 - **Idle timeout**: 5 minutes by default (auto-exits, cleans up its files). `DAEMON_IDLE_TIMEOUT_SECS` changes it — e.g. `3600` keeps an approved connection alive through gaps of up to an hour between commands, so a break doesn't cost a fresh approval. The daemon takes it from the environment of the command that spawns it, so a new value applies to the next daemon, not one already running. `0` and non-numbers fall back to the default. A longer timeout also keeps that connection usable without a prompt, by anything running as you, for longer. To keep the daemon that is already running alive, with no fixed end, run `caffeinate` instead.
 - **Cleanup**: endpoint + PID files are also removed on panics, and on Unix on SIGTERM/SIGINT; Windows Ctrl-C cleanup is best-effort only (a background daemon has no console to receive it). SIGQUIT, SIGHUP and SIGKILL skip cleanup by design — the leftover files are harmless and are reclaimed by the next daemon start.
+- **Saved approval (Chrome 162+)**: when you approve a connection, Chrome hands the CLI a token that lets later connections in without asking. The CLI keeps it in `~/.chrome-devtools-cli/approvals/<port>`, readable only by you, and sends it only to that port on `127.0.0.1`, so a daemon that timed out or was killed can be replaced without a new prompt. Chrome drops the token 30 minutes after the last connection closes, when it quits, and when you turn remote debugging off, which is how you withdraw an approval. Anything running as you can read the file, as it could already use a running daemon.
+- **Startup failures**: when the daemon can't start (an unwritable temp directory, say), the command that spawned it reports what it said instead of waiting out the startup timeout.
 - **Protocol**: Length-prefixed JSON over the Unix socket / loopback TCP. Responses carry the daemon's version, and the CLI warns when it differs from its own (an older daemon keeps serving after an upgrade until it idles out).
 - **Peer check (Unix)**: daemon and CLI each check that the other end of the socket runs as the same user, since on Linux the socket sits in the shared `/tmp`.
 - **Call timeouts**: a CDP call on a page gives up after 180 s (`CHROME_CDP_TIMEOUT_SECS`, read when the daemon starts), counted from before the request is written, so one stuck page can't hold the daemon for every other caller. A timed-out `Runtime.*` call asks Chrome to stop its JavaScript (`Runtime.terminateExecution`), but Chrome does not confirm the stop; other calls make no such request. Writing that stop request has its own 10 s budget (`SETUP_CALL_TIMEOUT`), starting after the original call's deadline and liveness check; a write that doesn't finish retires the connection. That budget is separate from the 180 s limit on the original call. The JavaScript dialogs a call answers (`--dialog-action`) count against its limit too: one that opens after it is left open, and the call fails. Calls that set a session up — the domain enables and blocklist write — give up after 10 s (restoring saved CSS media, WebAuthn, or mocks on a returning tab uses the ordinary call limit). When the socket is quiet for 30 s mid-call, and once more when a call's limit runs out, the daemon pings the browser; no answer within 15 s counts as a lost connection and the daemon exits, so a call can run up to 15 s past its limit, in addition to the bounded write of a termination request. `caffeinate` uses the same bounded check, and a write to the browser that doesn't finish within 180 s also counts as a lost connection.
@@ -367,6 +373,7 @@ src/
 ├── lib.rs            # CLI (clap) + command routing
 ├── cdp.rs            # Raw CDP over WebSocket (JSON-RPC) + persistent session
 ├── browser.rs        # Auto-connect (DevToolsActivePort, --port fallback)
+├── approval.rs       # Saved approvals: connecting again without a new prompt
 ├── daemon.rs         # Background daemon (persistent connection)
 ├── client.rs         # Talks to daemon via Unix socket
 ├── protocol.rs       # IPC message types (DaemonRequest / DaemonResponse)
@@ -395,7 +402,7 @@ src/
     ├── cookies.rs    # cookies / set-cookie / delete-cookie (Network.* cookie calls over the page's session)
     ├── network.rs    # network drain / live collection
     ├── network_mock.rs # mock-network / remove-network-mock (Fetch domain)
-    ├── sw_logs.rs    # extension service-worker log collection
+    ├── sw_logs.rs    # sw-logs / sw-network (extension service workers)
     └── third_party.rs # list-3p-tools/execute-3p-tool
 ```
 
@@ -441,7 +448,7 @@ To keep scripts where the agent skill finds them, copy the ones you want into th
 
 ## Agent skill
 
-`skill/chrome-devtools/SKILL.md` is a Claude Code skill that teaches the agent how to use this binary. Drop it into any Claude Code plugin's `skills/` directory and set `chrome-devtools` to the binary path. The skill covers the full workflow, all commands, and the `--target` pinning pattern — everything needed to reliably automate Chrome without large context overhead.
+`skill/chrome-devtools/SKILL.md` is a Claude Code skill that teaches the agent how to use this binary. Drop the whole `skill/chrome-devtools/` folder into any Claude Code plugin's `skills/` directory and set `chrome-devtools` to the binary path. `SKILL.md` covers the everyday workflow, all commands, and the `--target` pinning pattern; the files in `references/` go deeper on one topic each (connections, forms and dialogs, network, cookies, emulation, CSS, memory, passkeys), and the agent reads them only when it needs them.
 
 ## License
 

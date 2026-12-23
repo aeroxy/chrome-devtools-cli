@@ -14,6 +14,7 @@ src/
 ├── lib.rs            # CLI (clap) + command routing
 ├── cdp.rs            # Raw CDP over WebSocket (JSON-RPC) + persistent session
 ├── browser.rs        # Auto-connect (DevToolsActivePort, --port fallback)
+├── approval.rs       # Saved approvals: connecting again without a new prompt
 ├── daemon.rs         # Background daemon (persistent connection)
 ├── client.rs         # Talks to daemon via Unix socket
 ├── protocol.rs       # IPC message types (DaemonRequest / DaemonResponse)
@@ -41,7 +42,7 @@ src/
     ├── network_mock.rs # mock-network / remove-network-mock (Fetch domain)
     ├── css.rs        # css-styles (matched rules, cascade, var(), computed)
     ├── webauthn.rs   # configure-webauthn (virtual authenticator)
-    ├── sw_logs.rs    # extension service-worker log collection
+    ├── sw_logs.rs    # sw-logs / sw-network (extension service workers)
     └── third_party.rs # list-3p-tools/execute-3p-tool
 ```
 
@@ -62,6 +63,13 @@ It gets installed/copied into an agent's skills directory (e.g.
 in this repo, then re-sync/reinstall it, rather than editing the installed copy
 directly. `skill/chrome-devtools/CUSTOM_SCRIPTING.md` documents `run-script` and
 `adapter` in more depth.
+
+An agent loads `SKILL.md` whole for every browser task, so it holds only what any
+session needs: targeting, the connection rules, the everyday workflow, the stderr
+lines and a compact command reference. Detail about one topic goes in the matching
+file under `skill/chrome-devtools/references/`, which the table at the top of
+`SKILL.md` tells the agent when to read. A new command gets a line in the command
+reference and its explanation in a reference file.
 
 `skill/chrome-devtools/scripts/` is a standard part of the skill folder and lives
 next to `SKILL.md`. It ships empty (only a `.gitkeep`, since git does not track
@@ -204,6 +212,26 @@ Three rules keep it safe:
   `CdpClient::unread`, which `read_text` returns before reading the socket.
   Without that, the next command would never learn the dialog is open and
   could hang behind it.
+
+### Saved Approvals
+
+Chrome 162+ answers an approved handshake with an `X-DevTools-Auth-Token` header, and a later handshake that sends it back skips the consent dialog. `approval.rs` keeps it in a file per local port, which `CdpClient::connect` reads before and writes after the handshake. Chrome drops its tokens 30 minutes after the last connection closes, when it quits, and when remote debugging is turned off; an unknown token only brings the dialog back, so the file is never cleaned up. The token is as good as the approval: it goes only to `ws://127.0.0.1:<port>/devtools/browser`, never into output or errors. A 403 is a declined dialog, and its error tells agents not to retry. This does not replace `caffeinate`, since a pause of more than 30 minutes still loses the approval.
+
+### Daemon Startup
+
+`client.rs` keeps the spawned daemon's `Child` and its stderr (in an unnamed temp file, so nothing has to drain a pipe) and checks both while it waits for the endpoint, so a daemon that dies at startup fails the command at once with what it said. It names no browser problem, because the daemon binds its endpoint before it connects.
+
+### Unloaded Tabs
+
+Chrome frees background tabs to save memory, and restores a session without loading most of its tabs. A freed tab answers every call from an empty document, so `evaluate` and `snapshot` would report success on nothing; a restored one answers no call at all until something loads it. Chrome 161+ marks both with `subtype: "unloaded"`, but only on the `tab` target, which carries no page id. `unloaded_pages` (`cdp.rs`) therefore pairs the nth tab at a URL with the nth page at that URL. `load_unloaded` (`pages.rs`) then sends `Page.reload` before the session is set up, which wakes both kinds without bringing the tab to the front; Chrome holds later calls until the new document commits.
+
+### Moves Within a Document
+
+`note_navigation` (`cdp.rs`) records whether the page moved by `Page.navigatedWithinDocument` or by a main-frame `Page.frameNavigated`, because a URL comparison cannot tell a `pushState` from a page load. A new document wins: whatever its scripts do to the URL next, the earlier page is gone. It becomes `same_document` in the IPC response, and the CLI prints `(same document)`.
+
+### Logged Objects
+
+With `Runtime` enabled, Chrome keeps every object a page logs alive for the session to inspect. The CLI reads what it needs from the event itself, so after each command, and before a heap snapshot, `release_console_objects` drops the `console` object group. It sends the release without waiting for the answer and only when something was logged. Without it a page that logs large objects leaks for as long as the daemon stays attached, and heap snapshots blame the page for it.
 
 ### Unreadable Profile Directory
 
