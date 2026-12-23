@@ -80,6 +80,8 @@ pub fn known_args(cmd: &str) -> &'static [&'static str] {
             "media",
             "media_feature",
             "clear_media",
+            "show_clicks",
+            "hide_clicks",
         ],
         "css-styles" => &["selector", "computed", "ua_rules"],
         "mock-network" => &[
@@ -247,9 +249,7 @@ pub async fn execute_command(client: &mut CdpClient, req: &DaemonRequest) -> Res
                     block_url: req.block_url.clone(),
                     unblock_url: req.unblock_url.clone(),
                     clear_blocks: false,
-                    media: None,
-                    media_features: vec![],
-                    clear_media: false,
+                    ..Default::default()
                 };
                 params.validate()?;
 
@@ -335,6 +335,12 @@ pub async fn execute_command(client: &mut CdpClient, req: &DaemonRequest) -> Res
             "select-page" => commands::pages::select_page(client, &target_id).await,
             _ => unreachable!(),
         };
+    }
+
+    // An unloaded page answers nothing, setup calls included, or answers from
+    // an empty stand-in document.
+    if target.unloaded {
+        commands::pages::load_unloaded(client, &target_id).await?;
     }
 
     // Maintain a persistent CDP session for continuous event collection
@@ -496,6 +502,9 @@ pub async fn execute_command(client: &mut CdpClient, req: &DaemonRequest) -> Res
     // Append target ID so the caller can pin subsequent commands to this page
     let name = friendly::to_friendly(&target_id);
     let mut notes = page_errors;
+    if target.unloaded {
+        notes.push(commands::pages::LOADED_NOTE.to_string());
+    }
     notes.extend(heap_ids_note);
     match result {
         Ok(mut r) => {
@@ -705,9 +714,7 @@ async fn inner_execute(
                 block_url: req.block_url.clone(),
                 unblock_url: req.unblock_url.clone(),
                 clear_blocks: false,
-                media: None,
-                media_features: vec![],
-                clear_media: false,
+                ..Default::default()
             };
             params.validate()?;
 
@@ -896,6 +903,8 @@ async fn inner_execute(
                     .get("clear_media")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                show_clicks: args["show_clicks"].as_bool().unwrap_or(false),
+                hide_clicks: args["hide_clicks"].as_bool().unwrap_or(false),
             };
             params.validate()?;
             commands::emulation::emulate_tab(
@@ -1816,6 +1825,88 @@ mod tests {
              this time)"
         );
         calls_made(client, browser).await;
+    }
+
+    /// Two tabs, T1 with the daemon's session on it and T2.
+    fn two_tabs(method: &str, params: &Value) -> Answer {
+        match method {
+            "Target.getTargets" => reply(json!({"targetInfos": [
+                {"targetId": "T1", "type": "page", "url": "https://a.test/"},
+                {"targetId": "T2", "type": "page", "url": "https://b.test/"},
+            ]})),
+            _ => usual(method, params),
+        }
+    }
+
+    /// Each tab shows its clicks or doesn't, however often the daemon moves
+    /// its session between them.
+    #[tokio::test]
+    async fn shown_clicks_belong_to_their_tab() {
+        let set = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = set.clone();
+        let (mut client, browser) = fake_browser(move |method, params| {
+            if method == "Page.setInputVisualization" {
+                seen.lock().unwrap().push(params["clicks"].clone());
+            }
+            two_tabs(method, params)
+        })
+        .await;
+        let on = |target: &str, args: Value| DaemonRequest {
+            target: Some(target.into()),
+            ..request("emulate", args)
+        };
+        for (tab, args, says) in [
+            (
+                "T1",
+                json!({"show_clicks": true}),
+                "Clicks shown on the page",
+            ),
+            ("T2", json!({}), "No emulation overrides active."),
+            ("T1", json!({}), "Clicks: shown on the page"),
+            ("T1", json!({"hide_clicks": true}), "Clicks no longer shown"),
+            ("T1", json!({}), "No emulation overrides active."),
+        ] {
+            let result = execute_command(&mut client, &on(tab, args)).await.unwrap();
+            assert_eq!(result.output, says);
+        }
+        // Asked for, restored on the way back to T1, and turned off.
+        assert_eq!(*set.lock().unwrap(), [true, true, false]);
+        calls_made(client, browser).await;
+    }
+
+    /// A page the browser unloaded is loaded before anything else is asked of
+    /// it: until then it answers nothing, or from an empty document. Commands
+    /// that only name the tab leave it alone.
+    #[tokio::test]
+    async fn an_unloaded_page_is_loaded_before_the_command() {
+        let (mut client, browser) = fake_browser(|method, params| match method {
+            "Target.getTargets" => reply(json!({"targetInfos": [
+                {"targetId": "T1", "type": "page", "url": "https://a.test/"},
+                {"targetId": "B1", "type": "tab", "subtype": "unloaded", "url": "https://a.test/"},
+            ]})),
+            "Runtime.evaluate" if params["expression"] == "document.readyState" => {
+                value("complete")
+            }
+            _ => usual(method, params),
+        })
+        .await;
+        client.persistent_session = None;
+        client.persistent_target_id = None;
+
+        let list = request("list-pages", json!({}));
+        let list = execute_command(&mut client, &list).await.unwrap();
+        assert!(list.output.ends_with("https://a.test/ [unloaded]\n"));
+        let evaluate = request("evaluate", json!({"expression": "1"}));
+        let result = execute_command(&mut client, &evaluate).await.unwrap();
+        assert_eq!(result.notes, [commands::pages::LOADED_NOTE]);
+        let close = request("close-page", json!({}));
+        execute_command(&mut client, &close).await.unwrap();
+
+        let calls = calls_made(client, browser).await;
+        let position = |call: &str| calls.iter().position(|c| c.starts_with(call)).unwrap();
+        assert!(position("Page.reload") < position("Network.enable"));
+        let reloads = calls.iter().filter(|c| c.starts_with("Page.reload"));
+        assert_eq!(reloads.count(), 1, "{calls:?}");
     }
 
     /// Without the daemon, the session that saw the dialog open ends with the
