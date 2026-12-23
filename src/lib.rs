@@ -13,6 +13,7 @@ pub mod remote_object;
 pub mod result;
 pub mod telemetry;
 
+use crate::commands::input::MouseButton;
 use crate::protocol::DaemonRequest;
 use anyhow::Result;
 use clap::error::ErrorKind;
@@ -206,7 +207,12 @@ pub enum Commands {
     },
 
     /// Click an element by CSS selector
-    Click { selector: String },
+    Click {
+        selector: String,
+        /// Mouse button to press
+        #[arg(long, value_enum, default_value_t)]
+        button: MouseButton,
+    },
 
     /// Click at specific coordinates
     ClickAt {
@@ -214,6 +220,9 @@ pub enum Commands {
         x: f64,
         #[arg(allow_negative_numbers = true)]
         y: f64,
+        /// Mouse button to press
+        #[arg(long, value_enum, default_value_t)]
+        button: MouseButton,
     },
 
     /// Fill an input field by CSS selector (a file input takes a local file path)
@@ -1676,6 +1685,15 @@ fn set_cookie_args(command: &Commands) -> Result<serde_json::Value> {
     }))
 }
 
+/// Name the button only when it isn't the default: a daemon older than
+/// `--button` rejects arguments it doesn't know, and would refuse every click.
+fn with_button(mut args: serde_json::Value, button: MouseButton) -> serde_json::Value {
+    if button != MouseButton::Left {
+        args["button"] = json!(button.name());
+    }
+    args
+}
+
 fn build_request(cli: &Cli) -> Result<DaemonRequest> {
     // Resolve relative file paths to absolute so the daemon (which retains its
     // own startup CWD) resolves them correctly.
@@ -1781,8 +1799,12 @@ fn build_request(cli: &Cli) -> Result<DaemonRequest> {
             "evaluate",
             json!({"expression": expression, "dialog_action": dialog_action, "output": absolutize(output)?, "track_navigation": track_navigation}),
         ),
-        Commands::Click { selector } => ("click", json!({"selector": selector})),
-        Commands::ClickAt { x, y } => ("click-at", json!({"x": x, "y": y})),
+        Commands::Click { selector, button } => {
+            ("click", with_button(json!({"selector": selector}), *button))
+        }
+        Commands::ClickAt { x, y, button } => {
+            ("click-at", with_button(json!({"x": x, "y": y}), *button))
+        }
         Commands::Fill { selector, value } => {
             ("fill", json!({"selector": selector, "value": value}))
         }
@@ -1992,6 +2014,7 @@ fn cli_cwd() -> Option<String> {
 fn print_output(
     output: &str,
     navigated_to: Option<&str>,
+    same_document: bool,
     target_id: Option<&str>,
     notes: &[String],
     output_format: format::OutputFormat,
@@ -2006,7 +2029,13 @@ fn print_output(
         }
     }
     if let Some(navigated_to) = navigated_to {
-        eprintln!("[navigated to: {navigated_to}]");
+        // After the bracket, so whatever reads the URL out of it still can.
+        let kept = if same_document {
+            " (same document)"
+        } else {
+            ""
+        };
+        eprintln!("[navigated to: {navigated_to}]{kept}");
     }
     if let Some(target_id) = target_id {
         // No space after the colon: README and SKILL.md document `[target:name]`.
@@ -2045,6 +2074,7 @@ fn print_response(resp: &protocol::DaemonResponse, output_format: format::Output
         print_output(
             &resp.output,
             resp.navigated_to.as_deref(),
+            resp.same_document,
             resp.target_id.as_deref(),
             &resp.notes,
             output_format,
@@ -2060,6 +2090,7 @@ fn print_result(result: &result::CommandResult, output_format: format::OutputFor
     print_output(
         &result.output,
         result.navigated_to.as_deref(),
+        result.same_document,
         result.target_id.as_deref(),
         &result.notes,
         output_format,
@@ -2607,8 +2638,8 @@ pub async fn run() -> Result<()> {
     // Daemon not running — spawn it
     // Canonical spelling, so `--browser EDGE` and `--browser msedge` both label
     // the daemon `edge` in list-daemons.
-    client::spawn_daemon(&ws_url, &browser::canonical_name(&cli.browser))?;
-    if let Err(e) = client::wait_for_daemon(&key).await {
+    let mut daemon = client::spawn_daemon(&ws_url, &browser::canonical_name(&cli.browser))?;
+    if let Err(e) = client::wait_for_daemon(&key, &mut daemon).await {
         return run_direct_fallback(&cli, &ws_url, &e).await;
     }
 
@@ -2649,8 +2680,8 @@ async fn caffeinate(
     let first = match client::send_to_daemon(key, request).await {
         Ok(resp) => resp,
         Err(_) => {
-            client::spawn_daemon(ws_url, &browser::canonical_name(&cli.browser))?;
-            client::wait_for_daemon(key).await?;
+            let mut daemon = client::spawn_daemon(ws_url, &browser::canonical_name(&cli.browser))?;
+            client::wait_for_daemon(key, &mut daemon).await?;
             let mut resp = client::send_to_daemon(key, request).await?;
             add_new_connection_hint(&mut resp, cli, matches, key, ws_url);
             resp
@@ -3001,11 +3032,11 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
             )
             .await
         }
-        Commands::Click { selector } => {
-            commands::input::click(&mut client, &session_id, selector).await
+        Commands::Click { selector, button } => {
+            commands::input::click(&mut client, &session_id, selector, *button).await
         }
-        Commands::ClickAt { x, y } => {
-            commands::input::click_at(&mut client, &session_id, *x, *y, None).await
+        Commands::ClickAt { x, y, button } => {
+            commands::input::click_at(&mut client, &session_id, *x, *y, *button).await
         }
         Commands::Fill { selector, value } => {
             let cwd = cli_cwd();
@@ -3304,6 +3335,10 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
     let name = friendly::to_friendly(&target_id);
     let heap_ids_note = direct_heap_ids_note(&cli.command);
     result.map(|mut r| {
+        r.same_document = r
+            .navigated_to
+            .as_deref()
+            .is_some_and(|url| client.moved_within_document(url));
         r.target_id = Some(name);
         r.notes.extend(heap_ids_note);
         r
@@ -3784,6 +3819,16 @@ mod tests {
         }
         let dark = args_of(&["emulate", "--media-feature", "prefers-color-scheme=dark"]);
         assert_eq!(dark["media_feature"][0], "prefers-color-scheme=dark");
+        assert!(args_of(&["click", "#a"]).get("button").is_none());
+        assert_eq!(
+            args_of(&["click", "#a", "--button", "right"])["button"],
+            "right"
+        );
+        assert!(args_of(&["click-at", "1", "2"]).get("button").is_none());
+        assert_eq!(
+            args_of(&["click-at", "1", "2", "--button", "middle"])["button"],
+            "middle"
+        );
         let network = args_of(&["network"]);
         assert!(network.get("request_headers").is_none(), "{network}");
         assert!(network.get("response_headers").is_none(), "{network}");

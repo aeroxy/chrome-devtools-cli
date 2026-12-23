@@ -189,6 +189,20 @@ pub async fn select_page(client: &mut CdpClient, target_id: &str) -> Result<Comm
     Ok(result)
 }
 
+/// Whether the page shows `text`, with every run of whitespace on either side
+/// read as one space. How the text is broken into lines is the page's layout
+/// (`innerText` puts a newline between blocks and keeps those in `<pre>`), or
+/// that of wherever the caller copied it from, not part of what it says.
+fn text_shown_expr(text: &str) -> Result<String> {
+    let text = serde_json::to_string(text)?;
+    Ok(format!(
+        r#"(() => {{
+            const words = (s) => s.replace(/\s+/g, ' ');
+            return !!document.body && words(document.body.innerText).includes(words({text}).trim());
+        }})()"#
+    ))
+}
+
 /// Wait until the page body contains the given text, or timeout.
 pub async fn wait_for(
     client: &mut CdpClient,
@@ -196,8 +210,7 @@ pub async fn wait_for(
     text: &str,
     timeout_ms: u64,
 ) -> Result<CommandResult> {
-    let escaped = serde_json::to_string(text)?;
-    let check_expr = format!("document.body && document.body.innerText.includes({escaped})");
+    let check_expr = text_shown_expr(text)?;
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
 

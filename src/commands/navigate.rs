@@ -212,6 +212,7 @@ where
         let event: serde_json::Value = serde_json::from_str(&text)?;
         if event.get("method").is_some() {
             if matches(&event) {
+                client.note_navigation(&event);
                 return Ok(event);
             }
             // Another session's dialog belongs to its own page: `push_event`

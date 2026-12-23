@@ -52,6 +52,10 @@ pub struct DaemonResponse {
     pub output: String,
     pub error: String,
     pub navigated_to: Option<String>,
+    /// `navigated_to` was reached without loading a new document. Defaulted,
+    /// as a daemon older than this field doesn't say.
+    #[serde(default)]
+    pub same_document: bool,
     /// Friendly name of the page the command ran on; the CLI prints it as `[target:name]`.
     pub target_id: Option<String>,
     pub error_code: Option<u32>,

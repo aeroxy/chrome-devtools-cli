@@ -268,7 +268,8 @@ pub(crate) async fn lock_daemon_files_at(path: &std::path::Path) -> Result<std::
 /// and every later CLI call would spawn yet another daemon).
 ///
 /// The `eprintln!` diagnostics here are only visible when `__daemon__` is run
-/// in a foreground terminal: `spawn_daemon` detaches with stderr to null.
+/// in a foreground terminal: `spawn_daemon` detaches with stderr to a file
+/// that only a failed startup is read from.
 /// That's acceptable — every branch below fails safe (files are left in
 /// place and self-heal on the next daemon start), so the messages exist for
 /// interactive debugging, not operational monitoring.
@@ -519,7 +520,8 @@ pub async fn run_daemon(ws_url: &str, browser: &str) -> Result<()> {
         // Bind socket FIRST so the CLI knows the daemon is alive and can connect.
         // If we wait for CdpClient::connect first, a macOS network permission prompt
         // can block the daemon and cause the CLI's 5-second wait_for_daemon timeout to expire.
-        UnixListener::bind(&sock)?
+        UnixListener::bind(&sock)
+            .with_context(|| format!("Failed to listen on {}", sock.display()))?
     };
 
     #[cfg(windows)]
@@ -720,6 +722,7 @@ async fn handle_request(client: &mut CdpClient, req: &DaemonRequest) -> (DaemonR
                 output: result.output,
                 error: String::new(),
                 navigated_to: result.navigated_to,
+                same_document: result.same_document,
                 target_id: result.target_id,
                 error_code: result.error_code,
                 notes: result.notes,

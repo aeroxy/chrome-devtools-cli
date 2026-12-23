@@ -3,6 +3,7 @@ use serde_json::json;
 
 use crate::cdp::CdpClient;
 use crate::commands;
+use crate::commands::input::MouseButton;
 use crate::friendly;
 use crate::protocol::DaemonRequest;
 use crate::result::CommandResult;
@@ -46,8 +47,8 @@ pub fn known_args(cmd: &str) -> &'static [&'static str] {
             "max_height",
         ],
         "evaluate" => &["expression", "dialog_action", "output", "track_navigation"],
-        "click" => &["selector"],
-        "click-at" => &["x", "y"],
+        "click" => &["selector", "button"],
+        "click-at" => &["x", "y", "button"],
         "fill" => &["selector", "value"],
         "type-text" => &["text", "submit_key"],
         "press-key" => &["key"],
@@ -498,6 +499,10 @@ pub async fn execute_command(client: &mut CdpClient, req: &DaemonRequest) -> Res
     notes.extend(heap_ids_note);
     match result {
         Ok(mut r) => {
+            r.same_document = r
+                .navigated_to
+                .as_deref()
+                .is_some_and(|url| client.moved_within_document(url));
             r.target_id = Some(name);
             r.notes.extend(notes);
             r.connection_lost = connection_lost_on_detach;
@@ -775,14 +780,20 @@ async fn inner_execute(
             None => bail!("expression required"),
         },
         "click" => match args.get("selector").and_then(|v| v.as_str()) {
-            Some(sel) => commands::input::click(client, session_id, sel).await,
+            Some(sel) => {
+                let button = MouseButton::from_arg(args.get("button"))?;
+                commands::input::click(client, session_id, sel, button).await
+            }
             None => bail!("selector required"),
         },
         "click-at" => match (
             args.get("x").and_then(|v| v.as_f64()),
             args.get("y").and_then(|v| v.as_f64()),
         ) {
-            (Some(x), Some(y)) => commands::input::click_at(client, session_id, x, y, None).await,
+            (Some(x), Some(y)) => {
+                let button = MouseButton::from_arg(args.get("button"))?;
+                commands::input::click_at(client, session_id, x, y, button).await
+            }
             _ => bail!("x and y required"),
         },
         "fill" => match (
@@ -1361,6 +1372,74 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Cannot click option in disabled select: #b"
+        );
+        calls_made(client, browser).await;
+    }
+
+    /// The button is the one asked for, and the page sees it held down only
+    /// while it is.
+    #[tokio::test]
+    async fn a_click_presses_the_button_asked_for() {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let (mut client, browser) = fake_browser(move |method, params| {
+            if method == "Input.dispatchMouseEvent" && params["type"] != "mouseMoved" {
+                let press = (params["button"].clone(), params["buttons"].clone());
+                seen.lock().unwrap().push(press);
+            }
+            if method == "Page.getFrameTree" {
+                return reply(json!({"frameTree": {"frame": {"id": "F", "loaderId": "L"}}}));
+            }
+            usual(method, params)
+        })
+        .await;
+        for (button, report) in [
+            (None, "Clicked at (5, 6)"),
+            (Some("right"), "Right-clicked at (5, 6)"),
+            (Some("middle"), "Middle-clicked at (5, 6)"),
+        ] {
+            let mut args = json!({"x": 5, "y": 6});
+            if let Some(button) = button {
+                args["button"] = json!(button);
+            }
+            let result = execute_command(&mut client, &request("click-at", args))
+                .await
+                .unwrap();
+            assert_eq!(result.output, report);
+        }
+        let unknown = request("click-at", json!({"x": 5, "y": 6, "button": "side"}));
+        let error = failure(execute_command(&mut client, &unknown).await);
+        assert!(error.to_string().contains("'side'"), "{error}");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                (json!("left"), json!(1)),
+                (json!("left"), json!(0)),
+                (json!("right"), json!(2)),
+                (json!("right"), json!(0)),
+                (json!("middle"), json!(4)),
+                (json!("middle"), json!(0)),
+            ]
+        );
+        calls_made(client, browser).await;
+    }
+
+    /// An option is selected from script, which has no other button to press.
+    #[tokio::test]
+    async fn an_option_takes_only_a_left_click() {
+        let (mut client, browser) = fake_browser(|method, params| {
+            let expr = params["expression"].as_str().unwrap_or_default();
+            match method {
+                "Runtime.evaluate" if expr.contains("return 'option'") => value("option"),
+                _ => usual(method, params),
+            }
+        })
+        .await;
+        let click = request("click", json!({"selector": "#o", "button": "right"}));
+        let error = failure(execute_command(&mut client, &click).await);
+        assert!(
+            error.to_string().contains("not right-clicked: #o"),
+            "{error}"
         );
         calls_made(client, browser).await;
     }

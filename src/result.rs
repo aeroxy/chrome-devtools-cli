@@ -10,6 +10,8 @@ pub struct CommandResult {
     pub output: String,
     /// The URL the page navigated to during the command, if any.
     pub navigated_to: Option<String>,
+    /// It got there without loading a new document.
+    pub same_document: bool,
     /// The target (page) ID this command ran against, if applicable.
     pub target_id: Option<String>,
     /// Optional error code for non-fatal issues (e.g., partial failures).

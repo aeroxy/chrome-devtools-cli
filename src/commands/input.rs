@@ -163,25 +163,82 @@ async fn get_element_center(
     Ok((x, y))
 }
 
-async fn dispatch_mouse(
+/// The mouse button `click` and `click-at` press.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+impl MouseButton {
+    /// The name CDP and `--button` share.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+
+    /// From a daemon request's `button`, left when the CLI sent none.
+    pub(crate) fn from_arg(value: Option<&serde_json::Value>) -> Result<Self> {
+        match value.and_then(|v| v.as_str()) {
+            None => Ok(Self::Left),
+            Some(name) => clap::ValueEnum::from_str(name, false)
+                .map_err(|_| anyhow!("Unknown mouse button '{name}': use left, right or middle")),
+        }
+    }
+
+    /// Its bit in `MouseEvent.buttons`, which says what is held down.
+    fn held(self) -> u32 {
+        match self {
+            Self::Left => 1,
+            Self::Right => 2,
+            Self::Middle => 4,
+        }
+    }
+
+    fn clicked(self) -> &'static str {
+        match self {
+            Self::Left => "Clicked",
+            Self::Right => "Right-clicked",
+            Self::Middle => "Middle-clicked",
+        }
+    }
+}
+
+async fn move_mouse(client: &mut CdpClient, session_id: &str, x: f64, y: f64) -> Result<()> {
+    client
+        .send_to_target(
+            session_id,
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseMoved", "x": x, "y": y}),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Press `button` at a point, or let it go.
+async fn press_mouse(
     client: &mut CdpClient,
     session_id: &str,
-    event_type: &str,
-    x: f64,
-    y: f64,
-    button: &str,
-    click_count: u32,
+    (x, y): (f64, f64),
+    button: MouseButton,
+    down: bool,
 ) -> Result<()> {
     client
         .send_to_target(
             session_id,
             "Input.dispatchMouseEvent",
             json!({
-                "type": event_type,
+                "type": if down { "mousePressed" } else { "mouseReleased" },
                 "x": x,
                 "y": y,
-                "button": button,
-                "clickCount": click_count,
+                "button": button.name(),
+                "buttons": if down { button.held() } else { 0 },
+                "clickCount": 1,
             }),
         )
         .await?;
@@ -283,6 +340,7 @@ pub async fn click(
     client: &mut CdpClient,
     session_id: &str,
     selector: &str,
+    button: MouseButton,
 ) -> Result<CommandResult> {
     let initial_url = client.current_url(session_id).await?;
     // Native <option> elements don't always respond to mouse clicks, so an
@@ -317,6 +375,10 @@ pub async fn click(
 
     let res_val = result["result"]["value"].as_str().unwrap_or("error");
     match res_val {
+        "option" if button != MouseButton::Left => bail!(
+            "An <option> can only be selected, not {}: {selector}",
+            button.clicked().to_lowercase()
+        ),
         "option" => {
             // This evaluate is the click: a dialog from the change handler
             // means it worked.
@@ -365,6 +427,7 @@ pub async fn click(
                 Some(initial_url),
                 Some(selector),
                 pages_before,
+                button,
             )
             .await
         }
@@ -554,6 +617,7 @@ where
         let event: serde_json::Value = serde_json::from_str(&text)?;
         if event.get("method").is_some() {
             if start_event_matches(&event, session_id, methods, &mut matches) {
+                client.note_navigation(&event);
                 let method = event["method"].as_str().unwrap().to_string();
                 return Ok((method, client.events.len()));
             }
@@ -885,15 +949,16 @@ pub async fn click_at(
     session_id: &str,
     x: f64,
     y: f64,
-    initial_url: Option<String>,
+    button: MouseButton,
 ) -> Result<CommandResult> {
     let pages_before = page_ids_before(client).await?;
-    click_point(client, session_id, x, y, initial_url, None, pages_before).await
+    click_point(client, session_id, x, y, None, None, pages_before, button).await
 }
 
 /// Dispatch a click at `x, y`. With a selector, moving the pointer can change
 /// layout (`:hover`), so re-resolve the hit before pressing and follow the
 /// element if it moved.
+#[allow(clippy::too_many_arguments)]
 async fn click_point(
     client: &mut CdpClient,
     session_id: &str,
@@ -902,6 +967,7 @@ async fn click_point(
     initial_url: Option<String>,
     selector: Option<&str>,
     pages_before: Option<std::collections::HashSet<String>>,
+    button: MouseButton,
 ) -> Result<CommandResult> {
     let initial_url = match initial_url {
         Some(url) => url,
@@ -916,9 +982,7 @@ async fn click_point(
             "Moving the pointer there opened a dialog, so the click was not sent",
         )
     };
-    dispatch_mouse(client, session_id, "mouseMoved", x, y, "none", 0)
-        .await
-        .map_err(moved)?;
+    move_mouse(client, session_id, x, y).await.map_err(moved)?;
     if let Some(selector) = selector {
         let mut attempts = MAX_HIT_MOVES;
         loop {
@@ -930,9 +994,7 @@ async fn click_point(
                 HitRecheck::Follow((nx, ny)) => {
                     x = nx;
                     y = ny;
-                    dispatch_mouse(client, session_id, "mouseMoved", x, y, "none", 0)
-                        .await
-                        .map_err(moved)?;
+                    move_mouse(client, session_id, x, y).await.map_err(moved)?;
                     attempts -= 1;
                 }
                 HitRecheck::Unsettled => bail!(
@@ -943,22 +1005,19 @@ async fn click_point(
     }
     // The press starts the click: the page may act on it, as on a person's.
     client.input_sent = true;
-    dispatch_mouse(client, session_id, "mousePressed", x, y, "left", 1)
+    press_mouse(client, session_id, (x, y), button, true)
         .await
         // A dialog from the press handler means `mouseReleased` was never
         // sent: the click did not finish, though the press may have acted.
         .map_err(|e| mark_press_only_dialog(e, x, y))?;
-    dispatch_mouse(client, session_id, "mouseReleased", x, y, "left", 1).await?;
+    press_mouse(client, session_id, (x, y), button, false).await?;
 
     let new_document =
         navigation_after_input(wait_for_navigation(client, session_id).await, "click")?;
 
     let new_url = client.current_url(session_id).await?;
-    let mut result = CommandResult::output(format!("Clicked at ({x}, {y})")).with_navigation(
-        new_url,
-        initial_url,
-        new_document,
-    );
+    let mut result = CommandResult::output(format!("{} at ({x}, {y})", button.clicked()))
+        .with_navigation(new_url, initial_url, new_document);
     result.notes = opened_pages(client, session_id, pages_before.as_ref()).await?;
     Ok(result)
 }
@@ -973,7 +1032,7 @@ pub async fn hover(
     let (x, y) = get_element_center(client, session_id, selector, false).await?;
     // Here moving the pointer is the action.
     client.input_sent = true;
-    dispatch_mouse(client, session_id, "mouseMoved", x, y, "none", 0).await?;
+    move_mouse(client, session_id, x, y).await?;
     let new_url = client.current_url(session_id).await?;
     Ok(CommandResult::output(format!("Hovered: {selector}"))
         .with_navigated_to_if_changed(new_url, initial_url))
