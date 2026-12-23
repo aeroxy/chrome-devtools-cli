@@ -71,6 +71,8 @@ chrome-devtools --target warm-squid emulate --clear-blocks
 chrome-devtools --target warm-squid emulate --clear-all
 ```
 
+Rules and mocks set on a tab earlier also apply when the CLI loads an `[unloaded]` tab again. Ones that a command brings itself apply only after that load, as they would on a tab that was already open: `navigate --reload` afterwards if the page's own requests matter.
+
 ## Mocking responses (`mock-network`)
 
 Answer a tab's requests from the CLI instead of the server, to test error states, empty lists or an API that doesn't exist yet, without touching the backend. Patterns are URL globs: `*` matches any characters, `?` one.

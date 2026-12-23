@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::fmt::Write;
 
-use crate::cdp::CdpClient;
+use crate::cdp::{is_connection_lost, CdpClient};
 use crate::format::{format_structured, OutputFormat};
 use crate::friendly;
 use crate::result::CommandResult;
@@ -213,8 +213,14 @@ pub(crate) const LOADED_NOTE: &str =
 /// no page call at all, and a discarded one answers from an empty document
 /// with the page's URL. `Page.reload` is the browser's to handle, so both take
 /// it, and Chrome holds the calls after it until the new document is there
-/// (verified on Chrome 161 and 162).
-pub(crate) async fn load_unloaded(client: &mut CdpClient, target_id: &str) -> Result<()> {
+/// (verified on Chrome 161 and 162). With `leaving`, that is all it waits
+/// for: the command goes to another URL, so how this page gets on, or whether
+/// it ever finishes loading, doesn't matter.
+pub(crate) async fn load_unloaded(
+    client: &mut CdpClient,
+    target_id: &str,
+    leaving: bool,
+) -> Result<()> {
     // Mocks, blocked URLs and a viewport set on this tab earlier are for the
     // page's first requests and scripts too, so they come back before it does.
     // Only a tab that was open before has any, and that kind answers the calls
@@ -236,16 +242,18 @@ pub(crate) async fn load_unloaded(client: &mut CdpClient, target_id: &str) -> Re
                 std::time::Duration::from_millis(limit),
             )
             .await?;
+        if leaving {
+            return Ok(());
+        }
         super::navigate::wait_for_load(client, &session, limit, None).await
     }
     .await;
-    let lost = |e: &anyhow::Error| e.downcast_ref::<crate::cdp::ConnectionLost>().is_some();
     // Nothing can be written to a connection that is gone.
-    if !loaded.as_ref().is_err_and(lost) {
+    if !loaded.as_ref().is_err_and(is_connection_lost) {
         let detached = client.detach_from_target(&session).await;
         // Why the page didn't load matters more than an untidy session, but
         // not more than a connection the daemon has to give up.
-        if loaded.is_ok() || detached.as_ref().is_err_and(lost) {
+        if loaded.is_ok() || detached.as_ref().is_err_and(is_connection_lost) {
             detached?;
         }
     }
