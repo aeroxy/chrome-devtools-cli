@@ -219,7 +219,7 @@ Chrome 162+ answers an approved handshake with an `X-DevTools-Auth-Token` header
 
 ### Daemon Startup
 
-`client.rs` keeps the spawned daemon's `Child` and its stderr (in an unnamed temp file, so nothing has to drain a pipe) and checks both while it waits for the endpoint, so a daemon that dies at startup fails the command at once with what it said. It names no browser problem, because the daemon binds its endpoint before it connects.
+`client.rs` keeps the spawned daemon's `Child` and its stderr (in an unnamed temp file, so nothing has to drain a pipe) and checks both while it waits for the endpoint, so a daemon that dies at startup is reported at once with what it said. The command then runs directly (`run_direct_fallback`), while `caffeinate` fails. The reason is never the browser, because the daemon binds its endpoint before it connects.
 
 ### Unloaded Tabs
 

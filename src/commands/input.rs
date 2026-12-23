@@ -184,11 +184,13 @@ impl MouseButton {
 
     /// From a daemon request's `button`, left when the CLI sent none.
     pub(crate) fn from_arg(value: Option<&serde_json::Value>) -> Result<Self> {
-        match value.and_then(|v| v.as_str()) {
-            None => Ok(Self::Left),
-            Some(name) => clap::ValueEnum::from_str(name, false)
-                .map_err(|_| anyhow!("Unknown mouse button '{name}': use left, right or middle")),
-        }
+        let Some(value) = value else {
+            return Ok(Self::Left);
+        };
+        value
+            .as_str()
+            .and_then(|name| clap::ValueEnum::from_str(name, false).ok())
+            .ok_or_else(|| anyhow!("Unknown mouse button {value}: use left, right or middle"))
     }
 
     /// Its bit in `MouseEvent.buttons`, which says what is held down.

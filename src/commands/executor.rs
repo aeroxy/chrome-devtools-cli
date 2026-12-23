@@ -1447,9 +1447,12 @@ mod tests {
                 .unwrap();
             assert_eq!(result.output, report);
         }
-        let unknown = request("click-at", json!({"x": 5, "y": 6, "button": "side"}));
-        let error = failure(execute_command(&mut client, &unknown).await);
-        assert!(error.to_string().contains("'side'"), "{error}");
+        for unknown in [json!("side"), json!(2)] {
+            let args = json!({"x": 5, "y": 6, "button": unknown});
+            let error = failure(execute_command(&mut client, &request("click-at", args)).await);
+            let says = format!("Unknown mouse button {unknown}");
+            assert!(error.to_string().contains(&says), "{error}");
+        }
         assert_eq!(
             *sent.lock().unwrap(),
             [
@@ -1999,6 +2002,28 @@ mod tests {
         assert!(position("Page.reload") < position("Network.enable"));
         let reloads = calls.iter().filter(|c| c.starts_with("Page.reload"));
         assert_eq!(reloads.count(), 1, "{calls:?}");
+    }
+
+    /// When a page can't be loaded, that is what the command reports, even if
+    /// the session used for it can't be closed either.
+    #[tokio::test]
+    async fn a_page_that_cannot_be_loaded_says_why() {
+        let (mut client, browser) = fake_browser(|method, params| match method {
+            "Target.getTargets" => reply(json!({"targetInfos": [
+                {"targetId": "T1", "type": "page", "url": "https://a.test/"},
+                {"targetId": "B1", "type": "tab", "subtype": "unloaded", "url": "https://a.test/"},
+            ]})),
+            "Page.reload" => cdp_error("Reload refused"),
+            "Target.detachFromTarget" => cdp_error("No session with given id"),
+            _ => usual(method, params),
+        })
+        .await;
+        client.persistent_session = None;
+        client.persistent_target_id = None;
+        let evaluate = request("evaluate", json!({"expression": "1"}));
+        let error = failure(execute_command(&mut client, &evaluate).await);
+        assert!(format!("{error:#}").contains("Reload refused"), "{error:#}");
+        calls_made(client, browser).await;
     }
 
     /// Without the daemon, the session that saw the dialog open ends with the
