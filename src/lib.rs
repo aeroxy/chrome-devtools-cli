@@ -704,8 +704,8 @@ pub enum Commands {
         /// Skip the confirmation/refusal guard and kill unconditionally.
         ///
         /// Killing the daemon drops any already-approved remote-debugging
-        /// connection; reconnecting requires the human to re-approve the
-        /// browser's consent dialog. This does NOT fix "Failed to connect to
+        /// connection, and the browser may ask the human to approve the next
+        /// one. This does NOT fix "Failed to connect to
         /// Chrome" / "Failed to connect to Microsoft Edge" errors — do not use
         /// it as a retry step.
         #[arg(long)]
@@ -1372,8 +1372,8 @@ enum KillDaemonDecision {
     /// Interactive session — ask the human to confirm.
     PromptUser,
     /// Non-interactive (e.g. an agent) without `--force` — refuse outright.
-    /// Killing the daemon drops the approved Chrome connection and forces
-    /// the human to re-approve it, so an agent must never do this silently.
+    /// Killing the daemon drops the approved Chrome connection, and the next one
+    /// may need a human's approval, so an agent must never do this silently.
     RefuseNonInteractive,
 }
 
@@ -2439,17 +2439,17 @@ pub async fn run() -> Result<()> {
                 return Err(error::CliError::new(
                     error::ErrorCode::InvalidInput,
                     "Refusing to kill the daemon: this will NOT fix \"Failed to connect to \
-                     Chrome\" errors and will force the human to re-approve Chrome's \
-                     remote-debugging connection. If you are certain this is what you want, \
-                     re-run with --force.",
+                     Chrome\" errors, and the human may have to approve the next remote-debugging \
+                     connection. If you are certain this is what you want, re-run with \
+                     --force.",
                 )
                 .into());
             }
             KillDaemonDecision::PromptUser => {
                 use std::io::Write;
                 eprint!(
-                    "Kill the daemon? This drops the approved Chrome connection and will \
-                     require re-approval in Chrome. [y/N] "
+                    "Kill the daemon? This drops the approved Chrome connection, and Chrome \
+                     may ask you to approve the next one. [y/N] "
                 );
                 std::io::stderr().flush().ok();
                 let mut answer = String::new();
