@@ -10,6 +10,7 @@ use crate::cdp::{is_connection_lost, CdpClient};
 use crate::commands::executor;
 use crate::error::ErrorCode;
 use crate::protocol::*;
+use crate::result::CommandResult;
 use crate::telemetry;
 
 /// Carries the endpoint from the CLI to the daemon it spawns. Every local user
@@ -690,6 +691,22 @@ fn with_version(mut response: DaemonResponse) -> DaemonResponse {
     response
 }
 
+/// What a command ends in once the objects its page logged are released, and
+/// whether that found the connection gone, the only way it fails. The command
+/// came first and may have acted on the page, so its own outcome stands. Only
+/// `caffeinate` has no other: it asks whether the connection is up.
+fn after_release(
+    cmd_name: &str,
+    result: Result<CommandResult>,
+    released: Result<()>,
+) -> (Result<CommandResult>, bool) {
+    match released {
+        Ok(()) => (result, false),
+        Err(e) if cmd_name == "caffeinate" => (Err(e), true),
+        Err(_) => (result, true),
+    }
+}
+
 /// Run one request. The flag says it failed because Chrome's connection is
 /// gone, which the daemon exits on.
 async fn handle_request(client: &mut CdpClient, req: &DaemonRequest) -> (DaemonResponse, bool) {
@@ -697,10 +714,16 @@ async fn handle_request(client: &mut CdpClient, req: &DaemonRequest) -> (DaemonR
     let cmd_name = req.command.as_str();
     let result = executor::execute_command(client, req).await;
     // Whatever the command was, `caffeinate` included, it may have read
-    // console messages. Only a dead connection fails the write, and then the
-    // command's own outcome still stands.
-    let release_lost = !result.as_ref().is_err_and(is_connection_lost)
-        && client.release_console_objects().await.is_err();
+    // console messages. A dead connection has nothing left to release.
+    let lost = result
+        .as_ref()
+        .map_or_else(is_connection_lost, |r| r.connection_lost);
+    let released = if lost {
+        Ok(())
+    } else {
+        client.release_console_objects().await
+    };
+    let (result, release_lost) = after_release(cmd_name, result, released);
     match result {
         Ok(result) => {
             let duration = start.elapsed();
@@ -894,6 +917,23 @@ mod tests {
             chrome.await.unwrap(),
             ["Browser.getVersion", "Runtime.releaseObjectGroup"]
         );
+    }
+
+    /// A connection that goes down right after a command must not undo what
+    /// the command reports, or a click would be repeated. `caffeinate` reports
+    /// nothing else, and its loop has to stop on it.
+    #[test]
+    fn a_failed_release_fails_only_caffeinate() {
+        let gone = || Err(crate::cdp::ConnectionLost("reset".into()).into());
+        let clicked = || Ok(CommandResult::output("Clicked"));
+
+        let (result, lost) = after_release("click", clicked(), gone());
+        assert_eq!(result.unwrap().output, "Clicked");
+        assert!(lost);
+        let (result, lost) = after_release("caffeinate", clicked(), gone());
+        assert!(result.is_err_and(|e| is_connection_lost(&e)) && lost);
+        let (result, lost) = after_release("caffeinate", clicked(), Ok(()));
+        assert!(result.is_ok() && !lost);
     }
 
     #[test]
