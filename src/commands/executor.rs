@@ -2004,6 +2004,51 @@ mod tests {
         assert_eq!(reloads.count(), 1, "{calls:?}");
     }
 
+    /// Rules set on a tab before the browser unloaded it hold for the page's
+    /// own first requests, so they are back before it loads. Without them it
+    /// doesn't load, or those requests would reach the real server.
+    #[tokio::test]
+    async fn an_unloaded_page_gets_its_rules_back_before_it_loads() {
+        for refused in [false, true] {
+            let (mut client, browser) = fake_browser(move |method, params| match method {
+                "Target.getTargets" => reply(json!({"targetInfos": [
+                    {"targetId": "T2", "type": "page", "url": "https://a.test/"},
+                    {"targetId": "B2", "type": "tab", "subtype": "unloaded", "url": "https://a.test/"},
+                ]})),
+                "Network.setBlockedURLs" if refused => cdp_error("Rules refused"),
+                "Runtime.evaluate" if params["expression"] == "document.readyState" => {
+                    value("complete")
+                }
+                _ => usual(method, params),
+            })
+            .await;
+            client.emulation_saved.insert(
+                "T2".into(),
+                crate::cdp::TabEmulation {
+                    blocklist: vec!["*.png".into()],
+                    ..Default::default()
+                },
+            );
+            let evaluate = request("evaluate", json!({"expression": "1"}));
+            let result = execute_command(&mut client, &evaluate).await;
+            if refused {
+                let error = format!("{:#}", failure(result));
+                assert!(error.contains("not loaded again"), "{error}");
+                assert!(error.contains("Rules refused"), "{error}");
+            } else {
+                assert_eq!(result.unwrap().notes, [commands::pages::LOADED_NOTE]);
+            }
+            let calls = calls_made(client, browser).await;
+            let position = |call: &str| calls.iter().position(|c| c.starts_with(call));
+            let blocked = position("Network.setBlockedURLs").unwrap();
+            assert_eq!(
+                position("Page.reload").map(|reload| blocked < reload),
+                (!refused).then_some(true),
+                "{calls:?}"
+            );
+        }
+    }
+
     /// When a page can't be loaded, that is what the command reports, even if
     /// the session used for it can't be closed either.
     #[tokio::test]
