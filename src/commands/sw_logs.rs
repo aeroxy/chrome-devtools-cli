@@ -130,8 +130,10 @@ pub async fn collect_sw_network(
         if made.is_empty() {
             continue;
         }
-        let table = network::format_network_output(&made, OutputFormat::Text)?;
-        writeln!(text, "{}\n{}", worker.url, table.output).unwrap();
+        if format.is_text() {
+            let table = network::format_network_output(&made, format)?;
+            writeln!(text, "{}\n{}", worker.url, table.output).unwrap();
+        }
         for request in &mut made {
             request["extensionId"] = json!(extract_extension_id(&worker.url));
             request["source"] = json!(worker.url);
