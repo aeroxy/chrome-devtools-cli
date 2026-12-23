@@ -700,7 +700,13 @@ fn is_connection_lost(error: &anyhow::Error) -> bool {
 async fn handle_request(client: &mut CdpClient, req: &DaemonRequest) -> (DaemonResponse, bool) {
     let start = std::time::Instant::now();
     let cmd_name = req.command.as_str();
-    match executor::execute_command(client, req).await {
+    let result = executor::execute_command(client, req).await;
+    // Whatever the command was, `caffeinate` included, it may have read
+    // console messages. Only a dead connection fails the write, and then the
+    // command's own outcome still stands.
+    let release_lost = !result.as_ref().is_err_and(is_connection_lost)
+        && client.release_console_objects().await.is_err();
+    match result {
         Ok(result) => {
             let duration = start.elapsed();
             // `caffeinate` checks every few seconds, which would bury real
@@ -708,7 +714,7 @@ async fn handle_request(client: &mut CdpClient, req: &DaemonRequest) -> (DaemonR
             if cmd_name != "caffeinate" {
                 telemetry::log_command(cmd_name, duration, true, result.error_code);
             }
-            let connection_lost = result.connection_lost;
+            let connection_lost = result.connection_lost || release_lost;
             let response = DaemonResponse {
                 success: true,
                 output: result.output,
@@ -736,7 +742,7 @@ async fn handle_request(client: &mut CdpClient, req: &DaemonRequest) -> (DaemonR
                 error_code,
                 ..Default::default()
             };
-            (response, is_connection_lost(&e))
+            (response, release_lost || is_connection_lost(&e))
         }
     }
 }
@@ -845,6 +851,52 @@ mod tests {
             Some(ErrorCode::WebSocketDisconnected as u32),
             "{}",
             response.error
+        );
+    }
+
+    /// A page that logs while only `caffeinate` runs must not grow for as long
+    /// as the connection is kept up.
+    #[tokio::test]
+    async fn a_caffeinate_check_releases_logged_objects() {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{json, Value};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chrome = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut calls = Vec::new();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let call: Value = serde_json::from_str(&text).unwrap();
+                calls.push(call["method"].as_str().unwrap().to_string());
+                let logged = json!({
+                    "method": "Runtime.consoleAPICalled",
+                    "sessionId": "S",
+                    "params": {"type": "log", "args": [{"type": "object", "objectId": "1.1"}]}
+                });
+                for message in [logged, json!({"id": call["id"], "result": {}})] {
+                    let _ = ws.send(Message::Text(message.to_string())).await;
+                }
+            }
+            calls
+        });
+        let mut client = CdpClient::connect(&format!("ws://{addr}"), "Chrome")
+            .await
+            .unwrap();
+        client.persistent_session = Some("S".into());
+        let request: DaemonRequest =
+            serde_json::from_value(json!({"command": "caffeinate", "args": {}})).unwrap();
+
+        let (response, lost) = handle_request(&mut client, &request).await;
+
+        assert!(response.success && !lost, "{}", response.error);
+        assert_eq!(client.console_events.len(), 1);
+        drop(client);
+        assert_eq!(
+            chrome.await.unwrap(),
+            ["Browser.getVersion", "Runtime.releaseObjectGroup"]
         );
     }
 

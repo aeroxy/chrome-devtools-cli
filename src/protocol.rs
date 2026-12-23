@@ -165,6 +165,11 @@ pub fn same_browser(a: &str, b: &str) -> bool {
     }
 }
 
+/// The port of a browser on this machine, or `None` for any other endpoint.
+pub(crate) fn local_browser_port(url: &str) -> Option<u16> {
+    local_browser_endpoint(url).map(|(port, _)| port)
+}
+
 /// Port and session UUID of `ws://127.0.0.1:<port>/devtools/browser[/<uuid>]`,
 /// or `None` for any endpoint that is not exactly that shape.
 fn local_browser_endpoint(url: &str) -> Option<(u16, Option<&str>)> {

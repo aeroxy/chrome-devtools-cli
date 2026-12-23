@@ -1,4 +1,4 @@
-use crate::friendly;
+use crate::{approval, friendly};
 use anyhow::{anyhow, bail, Result};
 use futures_util::{
     stream::{SplitSink, SplitStream},
@@ -12,7 +12,9 @@ use std::pin::Pin;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     connect_async_with_config,
-    tungstenite::{protocol::WebSocketConfig, Message},
+    tungstenite::{
+        client::IntoClientRequest, protocol::WebSocketConfig, Error as WsError, Message,
+    },
     MaybeTlsStream, WebSocketStream,
 };
 
@@ -205,6 +207,9 @@ pub struct CdpClient {
     /// Console events ever buffered. Unlike the buffer's length it never
     /// drops, so a command can tell which events arrived while it ran.
     pub console_pushed: u64,
+    /// Console messages read since the last [`Self::release_console_objects`]
+    /// carried object handles, which keep those objects alive in the page.
+    console_objects_held: bool,
     /// Persistent URL block patterns for `Network.setBlockedURLs`.
     /// Re-applied by `ensure_persistent_session` whenever a new target is attached.
     pub blocklist: Vec<String>,
@@ -482,16 +487,32 @@ impl CdpClient {
     /// `browser` is the human-readable name for the diagnostics only — these
     /// messages are the ones a user actually reads, and telling an Edge user to
     /// go and check Chrome sends them to the wrong window.
+    ///
+    /// An approval Chrome gave earlier is sent along, and a new one is kept
+    /// for the next connection (see [`crate::approval`]).
     pub async fn connect(ws_url: &str, browser: &str) -> Result<Self> {
+        Self::connect_with_approval(ws_url, browser, approval::path_for(ws_url).as_deref()).await
+    }
+
+    async fn connect_with_approval(
+        ws_url: &str,
+        browser: &str,
+        approval_file: Option<&std::path::Path>,
+    ) -> Result<Self> {
         let timeout_dur = connect_timeout();
         let config = WebSocketConfig {
             max_message_size: Some(MAX_MESSAGE_SIZE),
             max_frame_size: Some(MAX_MESSAGE_SIZE),
             ..WebSocketConfig::default()
         };
-        let connecting = connect_async_with_config(ws_url, Some(config), false);
         let shown_url = redact_endpoint(ws_url);
-        let (ws, _) = tokio::time::timeout(timeout_dur, connecting)
+        let failed = |e: WsError| anyhow!("Failed to connect to {browser} at {shown_url}: {e}");
+        let mut request = ws_url.into_client_request().map_err(failed)?;
+        if let Some(token) = approval_file.and_then(approval::load) {
+            request.headers_mut().insert(approval::HEADER, token);
+        }
+        let connecting = connect_async_with_config(request, Some(config), false);
+        let (ws, response) = tokio::time::timeout(timeout_dur, connecting)
             .await
             .map_err(|_| {
                 anyhow!(
@@ -506,7 +527,22 @@ impl CdpClient {
                     timeout_dur.as_secs()
                 )
             })?
-            .map_err(|e| anyhow!("Failed to connect to {browser} at {shown_url}: {e}"))?;
+            .map_err(|e| match e {
+                WsError::Http(refusal) if refusal.status() == http::StatusCode::FORBIDDEN => {
+                    anyhow!(
+                        "{browser} refused the connection at {shown_url} (403 Forbidden). Someone \
+                         most likely declined its remote-debugging prompt. If you are an \
+                         automated agent: do not retry, ask the human first."
+                    )
+                }
+                e => failed(e),
+            })?;
+        if let (Some(file), Some(token)) = (approval_file, response.headers().get(approval::HEADER))
+        {
+            // Without it the next connection asks for approval, as it would
+            // have anyway; this one is up.
+            let _ = approval::save(file, token);
+        }
         let (write, read) = ws.split();
         Ok(Self {
             write,
@@ -526,6 +562,7 @@ impl CdpClient {
             network_events: std::collections::VecDeque::new(),
             console_events: std::collections::VecDeque::new(),
             console_pushed: 0,
+            console_objects_held: false,
             blocklist: Vec::new(),
             viewport: None,
             geolocation: None,
@@ -581,6 +618,8 @@ impl CdpClient {
         // target so a later drain under the new page can't return stale events.
         self.network_events.clear();
         self.console_events.clear();
+        // The detach below frees them.
+        self.console_objects_held = false;
 
         let old_target = self.persistent_target_id.clone();
 
@@ -990,6 +1029,32 @@ impl CdpClient {
         std::mem::take(&mut self.console_events).into()
     }
 
+    /// Let the page free the objects its console messages carried.
+    ///
+    /// With `Runtime` enabled, every object a page logs is held for the
+    /// session that heard about it, so a page that logs in a loop would grow
+    /// for as long as the daemon stays on its tab. Nothing here uses those
+    /// handles: the buffered events print from their previews. One release
+    /// covers all of them, and nobody waits for its reply, so it costs a
+    /// single write after commands that saw such a message.
+    ///
+    /// V8 files them all in the group "console", per session, so a DevTools
+    /// window open on the page keeps its own.
+    pub(crate) async fn release_console_objects(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.console_objects_held) {
+            return Ok(());
+        }
+        if let Some(session) = self.persistent_session.clone() {
+            self.send_raw_no_wait(
+                Some(&session),
+                "Runtime.releaseObjectGroup",
+                json!({"objectGroup": "console"}),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Forget calls that stopped waiting without cleaning up after
     /// themselves: a caller's own timeout (`probe_within_deadline` in
     /// navigate.rs) drops a call mid-wait, with its id still in
@@ -1052,6 +1117,7 @@ impl CdpClient {
                 }
                 "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
                     self.console_pushed += 1;
+                    self.console_objects_held |= carries_object_handles(&event);
                     self.console_events.push_back(slim_console_event(event));
                     if self.console_events.len() > MAX_PERSISTENT_EVENTS {
                         self.console_events.pop_front();
@@ -2237,6 +2303,15 @@ fn slim_network_event(event: Value) -> Value {
     json!({"method": event["method"], "sessionId": event["sessionId"], "params": params})
 }
 
+/// Whether a console event handed this session handles to page objects.
+fn carries_object_handles(event: &Value) -> bool {
+    let params = &event["params"];
+    let logged = params["args"].as_array().into_iter().flatten();
+    logged
+        .chain([&params["exceptionDetails"]["exception"]])
+        .any(|object| object["objectId"].is_string())
+}
+
 /// A console event without its stack traces, and with long strings cut.
 fn slim_console_event(mut event: Value) -> Value {
     if let Some(params) = event.get_mut("params").and_then(Value::as_object_mut) {
@@ -2748,6 +2823,96 @@ mod tests {
             "sessionId": "S",
             "params": {"type": "alert", "message": message}
         })
+    }
+
+    /// The token a person's approval earned is kept and sent with the next
+    /// connection, which then needs no approval and brings no new token.
+    #[tokio::test]
+    async fn an_approval_is_sent_with_the_next_connection() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("9222");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chrome = tokio::spawn(async move {
+            let mut sent = Vec::new();
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let answer = |request: &Request, mut response: Response| {
+                    let token = request.headers().get(approval::HEADER).cloned();
+                    if token.is_none() {
+                        let new = http::HeaderValue::from_static("T1");
+                        response.headers_mut().insert(approval::HEADER, new);
+                    }
+                    sent.push(token);
+                    Ok(response)
+                };
+                tokio_tungstenite::accept_hdr_async(tcp, answer)
+                    .await
+                    .unwrap();
+            }
+            sent
+        });
+        for _ in 0..2 {
+            CdpClient::connect_with_approval(&format!("ws://{addr}"), "Chrome", Some(&file))
+                .await
+                .unwrap();
+        }
+        let sent = chrome.await.unwrap();
+        assert_eq!(sent, [None, Some(http::HeaderValue::from_static("T1"))]);
+        assert_eq!(std::fs::read(&file).unwrap(), b"T1");
+    }
+
+    /// Declining the prompt must not read like a glitch worth retrying.
+    #[tokio::test]
+    async fn a_declined_connection_says_so() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let _ = tcp.read(&mut [0; 1024]).await;
+            let refusal = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+            tcp.write_all(refusal.as_bytes()).await.unwrap();
+        });
+        let error = CdpClient::connect(&format!("ws://{addr}"), "Edge")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Edge refused the connection"), "{error}");
+        assert!(error.contains("do not retry"), "{error}");
+    }
+
+    /// Objects the page logged are let go once per batch, however many
+    /// messages carried them, and only when some did.
+    #[tokio::test]
+    async fn logged_objects_are_released_once() {
+        let (mut client, chrome) = fake_chrome(|_| (std::time::Duration::ZERO, vec![])).await;
+        client.persistent_session = Some("S".into());
+        let logged = |session: &str, arg: Value| {
+            json!({
+                "method": "Runtime.consoleAPICalled",
+                "sessionId": session,
+                "params": {"type": "log", "args": [arg]}
+            })
+        };
+        // Neither a plain value nor another session's object is ours to free.
+        client.push_event(logged("S", json!({"type": "number", "value": 1})));
+        client.push_event(logged("T", json!({"type": "object", "objectId": "1.1"})));
+        client.release_console_objects().await.unwrap();
+
+        client.push_event(logged("S", json!({"type": "object", "objectId": "1.2"})));
+        client.push_event(json!({
+            "method": "Runtime.exceptionThrown",
+            "sessionId": "S",
+            "params": {"exceptionDetails": {"exception": {"type": "object", "objectId": "1.3"}}}
+        }));
+        client.release_console_objects().await.unwrap();
+        client.release_console_objects().await.unwrap();
+
+        assert_eq!(client.console_events.len(), 3, "the messages stay readable");
+        drop(client);
+        assert_eq!(chrome.await.unwrap(), ["Runtime.releaseObjectGroup"]);
     }
 
     /// A dialog set aside before the rule write is refused by the pre-write
