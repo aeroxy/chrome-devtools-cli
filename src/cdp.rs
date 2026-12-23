@@ -155,6 +155,16 @@ pub trait CdpClientTrait: Debug + Send {
     fn set_dialog_action(&mut self, action: Option<String>);
 }
 
+/// How a page moved, by the events Chrome sends for it.
+#[derive(Debug, Default, PartialEq)]
+enum Moved {
+    #[default]
+    No,
+    /// To this URL, in the same document.
+    Within(String),
+    NewDocument,
+}
+
 /// Concrete CDP client backed by a WebSocket connection.
 #[derive(Debug)]
 pub struct CdpClient {
@@ -187,6 +197,8 @@ pub struct CdpClient {
     pub input_sent: bool,
     /// Buffer for storing unhandled events (e.g., navigation events)
     pub events: std::collections::VecDeque<Value>,
+    /// How the page moved since `events` was last cleared.
+    moved: Moved,
     /// Messages already taken off the socket that `read_text` must return
     /// before reading more, oldest first. [`CdpClient::ping`] and queued
     /// dialog transitions fill it.
@@ -555,6 +567,7 @@ impl CdpClient {
             heap_capture: false,
             input_sent: false,
             events: std::collections::VecDeque::new(),
+            moved: Moved::default(),
             unread: std::collections::VecDeque::new(),
             deferred_replies: std::collections::VecDeque::new(),
             persistent_session: None,
@@ -581,6 +594,32 @@ impl CdpClient {
     /// Clear all buffered events.
     pub fn clear_events(&mut self) {
         self.events.clear();
+        self.moved = Moved::default();
+    }
+
+    /// Keep track of how the page moves. `push_event` does this for every
+    /// event it buffers; whoever takes one straight off the socket or out of
+    /// the buffer calls it too.
+    pub(crate) fn note_navigation(&mut self, event: &Value) {
+        let params = &event["params"];
+        match event["method"].as_str() {
+            // Whatever the new document's scripts do to the URL next, the
+            // page that was there is gone.
+            Some("Page.frameNavigated") if params["frame"]["parentId"].is_null() => {
+                self.moved = Moved::NewDocument;
+            }
+            Some("Page.navigatedWithinDocument") if self.moved != Moved::NewDocument => {
+                self.moved = Moved::Within(params["url"].as_str().unwrap_or_default().into());
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the page reached `url` in the document it already had: a
+    /// fragment, or a script's `history.pushState`. False when Chrome didn't
+    /// say so.
+    pub(crate) fn moved_within_document(&self, url: &str) -> bool {
+        matches!(&self.moved, Moved::Within(to) if to == url)
     }
 
     /// Fail a setup step. A lost connection is already unusable: writing a
@@ -1079,6 +1118,7 @@ impl CdpClient {
             return;
         }
         self.note_dialog_event(&event);
+        self.note_navigation(&event);
         if event["method"] == "Target.detachedFromTarget" {
             if let Some(sid) = event["params"]["sessionId"].as_str() {
                 self.session_ended(sid);
@@ -2881,6 +2921,31 @@ mod tests {
             .to_string();
         assert!(error.contains("Edge refused the connection"), "{error}");
         assert!(error.contains("do not retry"), "{error}");
+    }
+
+    /// A route change and a page load can end at the same URL. Only the first
+    /// leaves the page's state and earlier element lookups valid.
+    #[tokio::test]
+    async fn a_move_within_the_document_is_told_from_a_load() {
+        let (mut client, _chrome) = fake_chrome(|_| (std::time::Duration::ZERO, vec![])).await;
+        let within = |url: &str| json!({"method": "Page.navigatedWithinDocument", "params": {"frameId": "F", "url": url}});
+        let loaded =
+            |frame: Value| json!({"method": "Page.frameNavigated", "params": {"frame": frame}});
+
+        client.push_event(within("https://a.test/#two"));
+        client.push_event(loaded(json!({"id": "ad", "parentId": "F"})));
+        assert!(client.moved_within_document("https://a.test/#two"));
+        assert!(!client.moved_within_document("https://a.test/other"));
+
+        // The router of a page just loaded rewrites the URL.
+        client.push_event(loaded(json!({"id": "F"})));
+        client.push_event(within("https://a.test/#two"));
+        assert!(!client.moved_within_document("https://a.test/#two"));
+
+        // The next action starts over.
+        client.clear_events();
+        client.push_event(within("https://a.test/#two"));
+        assert!(client.moved_within_document("https://a.test/#two"));
     }
 
     /// Objects the page logged are let go once per batch, however many

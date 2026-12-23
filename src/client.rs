@@ -85,14 +85,55 @@ pub async fn send_to_daemon(key: &str, request: &DaemonRequest) -> Result<Daemon
     Ok(response)
 }
 
+/// A daemon this command spawned, until it is known to be up.
+pub struct SpawnedDaemon {
+    process: std::process::Child,
+    /// What it wrote to stderr. A file rather than a pipe: the daemon outlives
+    /// this command, and writing to a pipe nobody reads any more panics it.
+    stderr: Option<std::fs::File>,
+}
+
+impl SpawnedDaemon {
+    fn start(mut command: std::process::Command) -> Result<Self> {
+        // Only the reason for a failure depends on the file, so a temp
+        // directory that can't hold one doesn't stop the daemon.
+        let stderr = tempfile::tempfile().ok();
+        if let Some(copy) = stderr.as_ref().and_then(|file| file.try_clone().ok()) {
+            command.stderr(copy);
+        }
+        Ok(Self {
+            process: command.spawn()?,
+            stderr,
+        })
+    }
+
+    /// Why the daemon is gone, or `None` while it runs.
+    fn startup_failure(&mut self) -> Option<anyhow::Error> {
+        use std::io::{Read, Seek};
+        let status = self.process.try_wait().ok()??;
+        let mut said = Vec::new();
+        if let Some(file) = &mut self.stderr {
+            let _ = file.rewind();
+            let _ = file.take(MAX_STARTUP_STDERR).read_to_end(&mut said);
+        }
+        let said = String::from_utf8_lossy(&said);
+        Some(match said.trim() {
+            "" => anyhow::anyhow!("The daemon exited while starting ({status})"),
+            said => anyhow::anyhow!("The daemon exited while starting ({status}): {said}"),
+        })
+    }
+}
+
+/// How much of a failed daemon's stderr an error quotes.
+const MAX_STARTUP_STDERR: u64 = 4096;
+
 /// Spawn the daemon process in the background.
 ///
 /// `browser` is descriptive only — it is recorded in the daemon's info file so
 /// `list-daemons` can name the browser. The daemon's identity comes from
 /// `ws_url` alone.
-pub fn spawn_daemon(ws_url: &str, browser: &str) -> Result<()> {
-    daemon_command(&std::env::current_exe()?, ws_url, browser).spawn()?;
-    Ok(())
+pub fn spawn_daemon(ws_url: &str, browser: &str) -> Result<SpawnedDaemon> {
+    SpawnedDaemon::start(daemon_command(&std::env::current_exe()?, ws_url, browser))
 }
 
 /// The endpoint goes in the environment, not the arguments (see
@@ -117,7 +158,9 @@ fn daemon_command(exe: &std::path::Path, ws_url: &str, browser: &str) -> std::pr
 /// Keyed for the same reason as [`send_to_daemon`]: the loop must wait for the
 /// daemon this command just spawned for this endpoint, not settle for any
 /// daemon that happens to be running.
-pub async fn wait_for_daemon(key: &str) -> Result<()> {
+///
+/// A daemon that exits ends the wait at once, with the reason it gave.
+pub async fn wait_for_daemon(key: &str, daemon: &mut SpawnedDaemon) -> Result<()> {
     let deadline = tokio::time::Instant::now() + daemon_wait_timeout();
     let mut delay = Duration::from_millis(50);
     // A socket answered but rejected us: that is not the "not listening yet"
@@ -127,10 +170,16 @@ pub async fn wait_for_daemon(key: &str) -> Result<()> {
         if tokio::time::Instant::now() > deadline {
             return Err(daemon_start_timeout(refusal.as_ref()));
         }
+        // Looked at before the socket: another command's daemon may be the one
+        // that got it, and then this one's end doesn't matter.
+        let failure = daemon.startup_failure();
         match connect_daemon(key).await {
             Ok(_) => return Ok(()),
             Err(e) if e.downcast_ref::<PeerRefused>().is_some() => refusal = Some(e),
             Err(_) => {}
+        }
+        if let Some(failure) = failure {
+            return Err(failure);
         }
         // Simple jitter based on current time subseconds
         let jitter = SystemTime::now()
@@ -174,6 +223,30 @@ mod tests {
             plain.to_string().starts_with("Daemon failed to start"),
             "{plain:#}"
         );
+    }
+
+    /// Waiting out the whole timeout for a daemon that is already gone told
+    /// the caller nothing about why.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_dies_at_startup_says_why() {
+        let daemon_that = |script: &str| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            SpawnedDaemon::start(command).unwrap()
+        };
+        let started = std::time::Instant::now();
+        let error = wait_for_daemon("no-such-key", &mut daemon_that("echo no room >&2; exit 3"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exit status: 3): no room"), "{error}");
+        let error = wait_for_daemon("no-such-key", &mut daemon_that("exit 4"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.ends_with("(exit status: 4)"), "{error}");
+        assert!(started.elapsed() < daemon_wait_timeout());
     }
 
     #[test]
