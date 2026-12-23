@@ -1,3 +1,4 @@
+mod approval;
 pub mod browser;
 pub mod cdp;
 pub mod client;

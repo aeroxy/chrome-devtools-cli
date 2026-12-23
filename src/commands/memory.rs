@@ -71,6 +71,10 @@ async fn take_heapsnapshot_within(
         })?,
     );
 
+    // Logged objects this session still holds would show up in the snapshot
+    // as a leak the page doesn't have.
+    client.release_console_objects().await?;
+
     // HeapProfiler must be enabled before takeHeapSnapshot — Chrome rejects
     // the command otherwise. It stays enabled afterwards: turning it off makes
     // V8 forget the ids it gave objects, so the next snapshot would number
