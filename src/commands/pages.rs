@@ -215,6 +215,16 @@ pub(crate) const LOADED_NOTE: &str =
 /// it, and Chrome holds the calls after it until the new document is there
 /// (verified on Chrome 161 and 162).
 pub(crate) async fn load_unloaded(client: &mut CdpClient, target_id: &str) -> Result<()> {
+    // Mocks, blocked URLs and a viewport set on this tab earlier are for the
+    // page's first requests and scripts too, so they come back before it does.
+    // Only a tab that was open before has any, and that kind answers the calls
+    // that takes.
+    if client.emulation_saved.contains_key(target_id) {
+        client.ensure_persistent_session(target_id).await.context(
+            "The browser had unloaded this tab. Its page was not loaded again, because the \
+             settings kept for the tab (mocks, blocked URLs, emulation) could not be restored",
+        )?;
+    }
     let limit = crate::constants::NAVIGATION_TIMEOUT_MS;
     let session = client.attach_to_target(target_id).await?;
     let loaded = async {
