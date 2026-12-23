@@ -95,9 +95,11 @@ pub struct SpawnedDaemon {
 
 impl SpawnedDaemon {
     fn start(mut command: std::process::Command) -> Result<Self> {
-        // Only the reason for a failure depends on the file, so a temp
-        // directory that can't hold one doesn't stop the daemon.
-        let stderr = tempfile::tempfile().ok();
+        // Elsewhere too, because a temp directory that can't be written to is
+        // itself a reason the daemon fails. With no file at all it still runs.
+        let stderr = tempfile::tempfile()
+            .or_else(|_| tempfile::tempfile_in(dirs::home_dir().unwrap_or_default()))
+            .ok();
         if let Some(copy) = stderr.as_ref().and_then(|file| file.try_clone().ok()) {
             command.stderr(copy);
         }

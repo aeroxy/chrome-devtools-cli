@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::json;
 
 use crate::cdp::{CdpClient, GeolocationOverride, MediaOverride, ViewportOverride};
@@ -163,6 +163,7 @@ fn current_overrides(
     geolocation: Option<&GeolocationOverride>,
     media: Option<&MediaOverride>,
     saved: Option<&MediaOverride>,
+    show_clicks: bool,
     blocklist: &[String],
     format: OutputFormat,
 ) -> Result<CommandResult> {
@@ -189,6 +190,7 @@ fn current_overrides(
                 })),
                 "media": media.map(media_status),
                 "savedMedia": saved.map(media_status),
+                "showClicks": show_clicks,
                 "blockedUrls": blocklist,
             }),
             format,
@@ -216,6 +218,9 @@ fn current_overrides(
             describe_media_status(media)
         ));
     }
+    if show_clicks {
+        out.push_str("Clicks: shown on the page\n");
+    }
     if !blocklist.is_empty() {
         out.push_str("Blocked URLs:\n");
         for p in blocklist {
@@ -242,6 +247,7 @@ fn applied_actions(actions: Vec<String>, format: OutputFormat) -> Result<Command
 }
 
 /// Combined emulation parameters for the `emulate` command.
+#[derive(Default)]
 pub struct EmulateParams {
     pub viewport: Option<String>,
     pub device_scale_factor: Option<f64>,
@@ -263,6 +269,10 @@ pub struct EmulateParams {
     pub media_features: Vec<String>,
     /// Clear the CSS media emulation.
     pub clear_media: bool,
+    /// Draw a ripple in the page wherever it is clicked.
+    pub show_clicks: bool,
+    /// Stop drawing it.
+    pub hide_clicks: bool,
 }
 
 impl EmulateParams {
@@ -317,6 +327,8 @@ impl EmulateParams {
             || self.media.is_some()
             || !self.media_features.is_empty()
             || self.clear_media
+            || self.show_clicks
+            || self.hide_clicks
     }
 }
 
@@ -325,16 +337,24 @@ impl EmulateParams {
 /// command ends, so a media override set there would be gone by then, and the
 /// value the client keeps would belong to no tab: the next tab whose setup
 /// fails would get it. Only `emulate` sets media, so unlike the viewport it
-/// has no use within a single command.
-fn check_media_session(params: &EmulateParams, persistent: bool) -> Result<()> {
-    if (params.media.is_some() || !params.media_features.is_empty()) && !persistent {
-        anyhow::bail!(
-            "CSS media emulation needs the daemon's long-lived session for this tab, which this \
-             command is not running in (no daemon, or it could not attach), so the override \
-             would end with the command. Run it again once the daemon is up."
-        );
+/// has no use within a single command. Nor has showing clicks: `emulate`
+/// clicks nothing.
+fn check_lasting_session(params: &EmulateParams, persistent: bool) -> Result<()> {
+    if persistent {
+        return Ok(());
     }
-    Ok(())
+    let what = if params.media.is_some() || !params.media_features.is_empty() {
+        "CSS media emulation"
+    } else if params.show_clicks {
+        "Showing clicks"
+    } else {
+        return Ok(());
+    };
+    anyhow::bail!(
+        "{what} needs the daemon's long-lived session for this tab, which this command is not \
+         running in (no daemon, or it could not attach), so it would end with the command. Run \
+         it again once the daemon is up."
+    )
 }
 
 /// Execute the unified emulation command.
@@ -363,7 +383,7 @@ pub(crate) async fn emulate_tab(
     // before an invalid media feature stops the command.
     params.validate()?;
     let persistent = client.persistent_session.as_deref() == Some(session_id);
-    check_media_session(&params, persistent)?;
+    check_lasting_session(&params, persistent)?;
     let saved_tab = target_id.filter(|_| !persistent);
     let mut actions = Vec::new();
 
@@ -466,6 +486,22 @@ pub(crate) async fn emulate_tab(
         actions.push("Media emulation cleared".to_string());
     }
 
+    // The ripples end with the session that asked for them, so on a one-off
+    // session there is only the saved entry to correct.
+    let showed_clicks = match saved_tab.and_then(|t| client.emulation_saved.get_mut(t)) {
+        Some(saved) if params.hide_clicks || params.clear_all => {
+            std::mem::take(&mut saved.show_clicks)
+        }
+        _ => persistent && client.show_clicks,
+    };
+    if params.hide_clicks || (params.clear_all && showed_clicks) {
+        if persistent {
+            client.set_show_clicks(session_id, false).await?;
+            client.show_clicks = false;
+        }
+        actions.push("Clicks no longer shown".to_string());
+    }
+
     // 2. Handle setting viewport
     if let Some(viewport_str) = params.viewport {
         let (w, h) = parse_viewport(&viewport_str)?;
@@ -535,6 +571,15 @@ pub(crate) async fn emulate_tab(
         client.media = Some(next);
     }
 
+    if params.show_clicks {
+        client
+            .set_show_clicks(session_id, true)
+            .await
+            .context("This browser could not be told to show clicks")?;
+        client.show_clicks = true;
+        actions.push("Clicks shown on the page".to_string());
+    }
+
     // 5. If no specific action taken, show current overrides
     if actions.is_empty() {
         let saved_media = saved_tab
@@ -545,6 +590,7 @@ pub(crate) async fn emulate_tab(
             client.geolocation.as_ref(),
             client.media.as_ref().filter(|_| persistent),
             saved_media,
+            client.show_clicks && persistent,
             &client.blocklist,
             format,
         );
@@ -608,6 +654,8 @@ mod tests {
             media: None,
             media_features: vec![],
             clear_media: false,
+            show_clicks: false,
+            hide_clicks: false,
         }
     }
 
@@ -739,18 +787,18 @@ mod tests {
     fn media_needs_the_daemons_session() {
         let mut p = params();
         p.media = Some("print".into());
-        let err = check_media_session(&p, false).unwrap_err().to_string();
+        let err = check_lasting_session(&p, false).unwrap_err().to_string();
         assert!(err.contains("long-lived session"), "{err}");
-        assert!(check_media_session(&p, true).is_ok());
+        assert!(check_lasting_session(&p, true).is_ok());
         let mut p = params();
         p.media_features = vec!["prefers-color-scheme=dark".into()];
-        assert!(check_media_session(&p, false).is_err());
+        assert!(check_lasting_session(&p, false).is_err());
         // Clearing leaves nothing behind, and the viewport applies to the
         // command's own navigation.
         let mut p = params();
         p.clear_media = true;
         p.viewport = Some("800x600".into());
-        assert!(check_media_session(&p, false).is_ok());
+        assert!(check_lasting_session(&p, false).is_ok());
     }
 
     #[test]
@@ -864,6 +912,7 @@ mod tests {
             None,
             Some(&pending),
             Some(&saved),
+            true,
             &["*.png".into()],
             OutputFormat::Json,
         )
@@ -874,6 +923,7 @@ mod tests {
             json["savedMedia"],
             json!({"media": "print", "features": [["prefers-color-scheme", "dark"]]})
         );
+        assert_eq!(json["showClicks"], json!(true));
         assert_eq!(json["blockedUrls"], json!(["*.png"]));
         assert!(json["viewport"].is_null());
 
@@ -893,6 +943,7 @@ mod tests {
             Some(&geolocation),
             None,
             None,
+            false,
             &[],
             OutputFormat::Toon,
         )

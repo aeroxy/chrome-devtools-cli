@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::json;
 use std::fmt::Write;
 
@@ -76,20 +76,33 @@ pub async fn list_pages(client: &mut CdpClient, format: OutputFormat) -> Result<
         let mut out = String::new();
         for (i, page) in pages.iter().enumerate() {
             let name = friendly::to_friendly(&page.target_id);
-            writeln!(out, "[{i}] ({name}) {} — {}", page.title, page.url).unwrap();
+            let unloaded = if page.unloaded { " [unloaded]" } else { "" };
+            writeln!(
+                out,
+                "[{i}] ({name}) {} — {}{unloaded}",
+                page.title, page.url
+            )
+            .unwrap();
         }
         Ok(CommandResult::output(out))
     } else {
+        // On every page or on none: TOON prints rows with the same keys as a
+        // table, and spells out each one when they differ.
+        let any_unloaded = pages.iter().any(|p| p.unloaded);
         let items: Vec<_> = pages
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                json!({
+                let mut item = json!({
                     "index": i,
                     "target": friendly::to_friendly(&p.target_id),
                     "title": p.title,
                     "url": p.url,
-                })
+                });
+                if any_unloaded {
+                    item["unloaded"] = json!(p.unloaded);
+                }
+                item
             })
             .collect();
         let value = serde_json::to_value(&items)?;
@@ -187,6 +200,43 @@ pub async fn select_page(client: &mut CdpClient, target_id: &str) -> Result<Comm
     let mut result = CommandResult::output(format!("Activated page: {friendly_name}"));
     result.target_id = Some(friendly_name);
     Ok(result)
+}
+
+/// Printed beside the result of a command that had to load its page first.
+pub(crate) const LOADED_NOTE: &str =
+    "[loaded: the browser had unloaded this tab, so its page was loaded again first]";
+
+/// Load the page of a tab the browser has unloaded, where it is: activating
+/// the tab would do it too, but in front of whatever the user is looking at.
+///
+/// Until something loads it, a tab that was restored but never opened answers
+/// no page call at all, and a discarded one answers from an empty document
+/// with the page's URL. `Page.reload` is the browser's to handle, so both take
+/// it, and Chrome holds the calls after it until the new document is there
+/// (verified on Chrome 161 and 162).
+pub(crate) async fn load_unloaded(client: &mut CdpClient, target_id: &str) -> Result<()> {
+    let limit = crate::constants::NAVIGATION_TIMEOUT_MS;
+    let session = client.attach_to_target(target_id).await?;
+    let loaded = async {
+        client
+            .send_to_target_within(
+                &session,
+                "Page.reload",
+                json!({}),
+                std::time::Duration::from_millis(limit),
+            )
+            .await?;
+        super::navigate::wait_for_load(client, &session, limit, None).await
+    }
+    .await;
+    // Nothing can be written to a connection that is gone.
+    let lost = loaded
+        .as_ref()
+        .is_err_and(|e| e.downcast_ref::<crate::cdp::ConnectionLost>().is_some());
+    if !lost {
+        client.detach_from_target(&session).await?;
+    }
+    loaded.context("The browser had unloaded this tab, and loading its page again failed")
 }
 
 /// Whether the page shows `text`, with every run of whitespace on either side

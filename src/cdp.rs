@@ -231,6 +231,9 @@ pub struct CdpClient {
     pub geolocation: Option<GeolocationOverride>,
     /// Active CSS media emulation, re-applied on target switch.
     pub media: Option<MediaOverride>,
+    /// Whether the active tab shows where it is clicked, re-applied on target
+    /// switch.
+    pub show_clicks: bool,
     /// Virtual WebAuthn authenticator on the active tab, re-created on target
     /// switch because Chrome removes it when the session that added it detaches.
     pub webauthn: Option<VirtualAuthenticator>,
@@ -278,6 +281,9 @@ pub struct TargetInfo {
     pub url: String,
     #[allow(dead_code)]
     pub target_type: String,
+    /// A page whose tab the browser unloaded, to save memory or because it was
+    /// restored and not opened yet. Chrome 161+ says so.
+    pub unloaded: bool,
 }
 
 /// Active viewport override. Stored structured (not as a display string) so it
@@ -362,6 +368,7 @@ pub struct TabEmulation {
     pub viewport: Option<ViewportOverride>,
     pub geolocation: Option<GeolocationOverride>,
     pub media: Option<MediaOverride>,
+    pub show_clicks: bool,
     pub webauthn: Option<VirtualAuthenticator>,
     pub network_mocks: Vec<crate::commands::network_mock::NetworkMock>,
     /// Session whose Fetch interception these mocks belong to. A failed detach
@@ -377,6 +384,7 @@ impl TabEmulation {
             && self.viewport.is_none()
             && self.geolocation.is_none()
             && self.media.is_none()
+            && !self.show_clicks
             && self.webauthn.is_none()
             && self.network_mocks.is_empty()
     }
@@ -580,6 +588,7 @@ impl CdpClient {
             viewport: None,
             geolocation: None,
             media: None,
+            show_clicks: false,
             webauthn: None,
             network_mocks: Vec::new(),
             fetch_may_be_enabled: false,
@@ -720,6 +729,7 @@ impl CdpClient {
                 viewport: self.viewport.take(),
                 geolocation: self.geolocation.take(),
                 media: self.media.take(),
+                show_clicks: std::mem::take(&mut self.show_clicks),
                 webauthn: self.webauthn.take(),
                 network_mocks: std::mem::take(&mut self.network_mocks),
                 session_id: old_session.clone(),
@@ -777,6 +787,7 @@ impl CdpClient {
         self.viewport = restored.viewport;
         self.geolocation = restored.geolocation;
         self.media = restored.media;
+        self.show_clicks = restored.show_clicks;
         self.webauthn = restored.webauthn;
         self.network_mocks = restored.network_mocks;
 
@@ -816,6 +827,7 @@ impl CdpClient {
                 viewport: self.viewport.take(),
                 geolocation: self.geolocation.take(),
                 media: self.media.take(),
+                show_clicks: std::mem::take(&mut self.show_clicks),
                 webauthn: self.webauthn.take(),
                 network_mocks: std::mem::take(&mut self.network_mocks),
                 session_id: Some(session_id.to_string()),
@@ -895,6 +907,7 @@ impl CdpClient {
             self.viewport = None;
             self.geolocation = None;
             self.media = None;
+            self.show_clicks = false;
             self.webauthn = None;
             self.network_mocks.clear();
             self.persistent_session = None;
@@ -935,6 +948,9 @@ impl CdpClient {
             self.send_to_target(session_id, "Emulation.setEmulatedMedia", media.cdp_params())
                 .await?;
         }
+        if self.show_clicks {
+            self.set_show_clicks(session_id, true).await?;
+        }
         if let Some(options) = self.webauthn.as_ref().map(|a| a.options.clone()) {
             // The old authenticator went with the session that added it, so a
             // new one replaces it; credentials registered before do not come
@@ -948,6 +964,18 @@ impl CdpClient {
                 Err(_) => self.webauthn = None,
             }
         }
+        Ok(())
+    }
+
+    /// Have the page draw a ripple wherever it is clicked, until told
+    /// otherwise or until this session ends.
+    pub(crate) async fn set_show_clicks(&mut self, session_id: &str, show: bool) -> Result<()> {
+        self.send_to_target(
+            session_id,
+            "Page.setInputVisualization",
+            json!({"clicks": show}),
+        )
+        .await?;
         Ok(())
     }
 
@@ -2084,53 +2112,27 @@ impl CdpClient {
 
     /// List all open page targets.
     pub async fn get_page_targets(&mut self) -> Result<Vec<TargetInfo>> {
-        let result = self.send("Target.getTargets", json!({})).await?;
-        let targets = result["targetInfos"].as_array().ok_or_else(|| {
-            anyhow!("Malformed Target.getTargets response: missing 'targetInfos' array")
-        })?;
-
-        let mut pages = Vec::new();
-        for t in targets {
-            let target_type = t["type"].as_str().unwrap_or("");
-            if target_type == "page" {
-                let target_id = t["targetId"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("Malformed TargetInfo: missing 'targetId'"))?
-                    .to_string();
-                let title = t["title"].as_str().unwrap_or("").to_string();
-                let url = t["url"].as_str().unwrap_or("").to_string();
-
-                pages.push(TargetInfo {
-                    target_id,
-                    title,
-                    url,
-                    target_type: target_type.to_string(),
-                });
-            }
-        }
-        Ok(pages)
+        // The default, which leaves tabs out, but with them: only a tab says
+        // that its page is unloaded.
+        let with_tabs = json!({"filter": [{"type": "browser", "exclude": true}, {}]});
+        let result = self.send("Target.getTargets", with_tabs).await?;
+        let targets = target_infos(&result)?;
+        let unloaded = unloaded_pages(targets);
+        targets
+            .iter()
+            .filter(|t| t["type"] == "page")
+            .map(|t| {
+                let mut page = target_info(t)?;
+                page.unloaded = unloaded.contains(page.target_id.as_str());
+                Ok(page)
+            })
+            .collect()
     }
 
     /// List all targets (pages, workers, etc.).
     pub async fn get_all_targets(&mut self) -> Result<Vec<TargetInfo>> {
         let result = self.send("Target.getTargets", json!({})).await?;
-        let targets = result["targetInfos"].as_array().ok_or_else(|| {
-            anyhow!("Malformed Target.getTargets response: missing 'targetInfos' array")
-        })?;
-
-        let mut all = Vec::new();
-        for t in targets {
-            all.push(TargetInfo {
-                target_id: t["targetId"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("Malformed TargetInfo: missing 'targetId'"))?
-                    .to_string(),
-                title: t["title"].as_str().unwrap_or("").to_string(),
-                url: t["url"].as_str().unwrap_or("").to_string(),
-                target_type: t["type"].as_str().unwrap_or("").to_string(),
-            });
-        }
-        Ok(all)
+        target_infos(&result)?.iter().map(target_info).collect()
     }
 
     /// Attach to a target and return the session ID for subsequent commands.
@@ -2294,6 +2296,55 @@ impl CdpClient {
             .nth(idx)
             .ok_or_else(|| anyhow!("No page at index {idx}"))
     }
+}
+
+fn target_infos(result: &Value) -> Result<&[Value]> {
+    result["targetInfos"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| anyhow!("Malformed Target.getTargets response: missing 'targetInfos' array"))
+}
+
+fn target_info(t: &Value) -> Result<TargetInfo> {
+    let text = |key: &str| t[key].as_str().unwrap_or("").to_string();
+    Ok(TargetInfo {
+        target_id: t["targetId"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Malformed TargetInfo: missing 'targetId'"))?
+            .to_string(),
+        title: text("title"),
+        url: text("url"),
+        target_type: text("type"),
+        unloaded: false,
+    })
+}
+
+/// IDs of the pages in tabs Chrome has unloaded.
+///
+/// A tab and its page are separate targets, and nothing in either names the
+/// other. They share the URL, and Chrome lists both kinds in the same order,
+/// so the nth tab at a URL holds the nth page there (verified on Chrome 161
+/// and 162, with several tabs at one URL). When the numbers differ, such as
+/// while a tab navigates, none of them is taken for unloaded: loading a page
+/// that already is would throw away what someone typed into it.
+fn unloaded_pages(targets: &[Value]) -> std::collections::HashSet<&str> {
+    let ids_at = |kind: &str, url: &Value| -> Vec<&str> {
+        targets
+            .iter()
+            .filter(|t| t["type"] == kind && t["url"] == *url)
+            .filter_map(|t| t["targetId"].as_str())
+            .collect()
+    };
+    targets
+        .iter()
+        .filter(|t| t["type"] == "tab" && t["subtype"] == "unloaded")
+        .filter_map(|tab| {
+            let tabs = ids_at("tab", &tab["url"]);
+            let pages = ids_at("page", &tab["url"]);
+            let nth = tabs.iter().position(|id| tab["targetId"] == *id)?;
+            (tabs.len() == pages.len()).then(|| pages[nth])
+        })
+        .collect()
 }
 
 /// Longest string argument a buffered console event keeps. A page can log a
@@ -2623,48 +2674,38 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_target_infos() {
-        // Valid response with one page and one background_page
-        let valid_resp = json!({
-            "targetInfos": [
-                {
-                    "targetId": "123",
-                    "type": "page",
-                    "title": "Test Page",
-                    "url": "https://example.com"
-                },
-                {
-                    "targetId": "456",
-                    "type": "background_page",
-                    "title": "BG",
-                    "url": "chrome-extension://..."
-                }
-            ]
-        });
+    fn a_malformed_target_list_is_an_error() {
+        assert!(target_infos(&json!({"targetInfos": []}))
+            .unwrap()
+            .is_empty());
+        assert!(target_infos(&json!({})).is_err());
+        assert!(target_info(&json!({"type": "page"})).is_err());
+        let page =
+            json!({"targetId": "T", "type": "page", "title": "Hi", "url": "https://a.test/"});
+        let page = target_info(&page).unwrap();
+        assert_eq!((&*page.target_id, &*page.title), ("T", "Hi"));
+    }
 
-        let mut pages = Vec::new();
-        let targets = valid_resp["targetInfos"].as_array().unwrap();
-        for t in targets {
-            if t["type"].as_str() == Some("page") {
-                pages.push(TargetInfo {
-                    target_id: t["targetId"].as_str().unwrap().to_string(),
-                    title: t["title"].as_str().unwrap_or("").to_string(),
-                    url: t["url"].as_str().unwrap_or("").to_string(),
-                    target_type: "page".to_string(),
-                });
-            }
-        }
-        assert_eq!(pages.len(), 1);
-        assert_eq!(pages[0].target_id, "123");
-
-        // Empty response
-        let empty_resp = json!({"targetInfos": []});
-        let targets = empty_resp["targetInfos"].as_array().unwrap();
-        assert!(targets.is_empty());
-
-        // Malformed - missing targetInfos
-        let malformed_resp = json!({});
-        assert!(malformed_resp["targetInfos"].as_array().is_none());
+    #[test]
+    fn an_unloaded_tab_marks_its_own_page() {
+        let target =
+            |id: &str, kind: &str, url: &str| json!({"targetId": id, "type": kind, "url": url});
+        let unloaded = |id: &str, url: &str| json!({"targetId": id, "type": "tab", "subtype": "unloaded", "url": url});
+        // Two tabs show /a, and only the second one is unloaded.
+        let mut targets = vec![
+            target("p1", "page", "/a"),
+            target("p2", "page", "/b"),
+            target("p3", "page", "/a"),
+            target("t1", "tab", "/a"),
+            target("t2", "tab", "/b"),
+            unloaded("t3", "/a"),
+        ];
+        assert_eq!(unloaded_pages(&targets), ["p3"].into());
+        targets.push(unloaded("t4", "/c"));
+        assert_eq!(unloaded_pages(&targets), ["p3"].into(), "no page at /c");
+        // A third page at /a leaves open which one the unloaded tab holds.
+        targets.push(target("p4", "page", "/a"));
+        assert!(unloaded_pages(&targets).is_empty());
     }
 
     // Per-tab emulation isolation: the save/restore that `ensure_persistent_session`

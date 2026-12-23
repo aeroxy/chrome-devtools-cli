@@ -364,6 +364,13 @@ pub enum Commands {
         /// Clear CSS media emulation (type and features)
         #[arg(long)]
         clear_media: bool,
+        /// Draw a ripple on the page wherever this CLI clicks, for a person
+        /// watching or a recording
+        #[arg(long, conflicts_with = "hide_clicks")]
+        show_clicks: bool,
+        /// Stop drawing it
+        #[arg(long)]
+        hide_clicks: bool,
         // Note: --block-url / --unblock-url are global flags (see `Cli`); they
         // work on `emulate` via clap's global-arg inheritance.
     },
@@ -1828,6 +1835,8 @@ fn build_request(cli: &Cli) -> Result<DaemonRequest> {
             media,
             media_feature,
             clear_media,
+            show_clicks,
+            hide_clicks,
         } => {
             let mut args = json!({"viewport": viewport, "device_scale_factor": device_scale_factor, "mobile": mobile, "geolocation": geolocation, "accuracy": accuracy, "clear_viewport": clear_viewport, "clear_geolocation": clear_geolocation, "clear_all": clear_all, "clear_blocks": clear_blocks});
             // Sent only when used: a daemon from before these options rejects
@@ -1840,6 +1849,12 @@ fn build_request(cli: &Cli) -> Result<DaemonRequest> {
             }
             if *clear_media {
                 args["clear_media"] = json!(true);
+            }
+            if *show_clicks {
+                args["show_clicks"] = json!(true);
+            }
+            if *hide_clicks {
+                args["hide_clicks"] = json!(true);
             }
             ("emulate", args)
         }
@@ -2833,9 +2848,7 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
                     block_url: cli.block_url.clone(),
                     unblock_url: cli.unblock_url.clone(),
                     clear_blocks: false,
-                    media: None,
-                    media_features: vec![],
-                    clear_media: false,
+                    ..Default::default()
                 };
                 params.validate()?;
 
@@ -2903,6 +2916,9 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
         };
     }
 
+    if target.unloaded {
+        commands::pages::load_unloaded(&mut client, &target_id).await?;
+    }
     let session_id = client.attach_to_target(&target_id).await?;
 
     // Extract dialog_action if set (only available on Evaluate command, but
@@ -2961,9 +2977,7 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
                 block_url: cli.block_url.clone(),
                 unblock_url: cli.unblock_url.clone(),
                 clear_blocks: false,
-                media: None,
-                media_features: vec![],
-                clear_media: false,
+                ..Default::default()
             };
             params.validate()?;
 
@@ -3089,6 +3103,8 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
             media,
             media_feature,
             clear_media,
+            show_clicks,
+            hide_clicks,
         } => {
             let params = commands::emulation::EmulateParams {
                 viewport: viewport.clone(),
@@ -3106,6 +3122,8 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
                 media: media.clone(),
                 media_features: media_feature.clone(),
                 clear_media: *clear_media,
+                show_clicks: *show_clicks,
+                hide_clicks: *hide_clicks,
             };
             params.validate()?;
             commands::emulation::emulate(&mut client, &session_id, cli.output_format(), params)
@@ -3341,6 +3359,9 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
             .is_some_and(|url| client.moved_within_document(url));
         r.target_id = Some(name);
         r.notes.extend(heap_ids_note);
+        if target.unloaded {
+            r.notes.push(commands::pages::LOADED_NOTE.to_string());
+        }
         r
     })
 }
@@ -3814,7 +3835,13 @@ mod tests {
             true
         );
         let emulate = args_of(&["emulate", "--viewport", "400x300"]);
-        for key in ["media", "media_feature", "clear_media"] {
+        for key in [
+            "media",
+            "media_feature",
+            "clear_media",
+            "show_clicks",
+            "hide_clicks",
+        ] {
             assert!(emulate.get(key).is_none(), "{key}: {emulate}");
         }
         let dark = args_of(&["emulate", "--media-feature", "prefers-color-scheme=dark"]);
