@@ -121,6 +121,13 @@ pub fn known_args(cmd: &str) -> &'static [&'static str] {
         ],
         "delete-cookie" => &["name", "domain", "path"],
         "sw-logs" => &["duration", "extension_id"],
+        "sw-network" => &[
+            "duration",
+            "extension_id",
+            "type",
+            "request_headers",
+            "response_headers",
+        ],
         "run-script" => &[
             "file_path",
             "script_args",
@@ -182,7 +189,13 @@ fn validate_args(cmd: &str, args: &serde_json::Value) -> Result<()> {
 fn is_browser_level(cmd: &str) -> bool {
     matches!(
         cmd,
-        "list-pages" | "new-page" | "sw-logs" | "kill-daemon" | "list-daemons" | "caffeinate"
+        "list-pages"
+            | "new-page"
+            | "sw-logs"
+            | "sw-network"
+            | "kill-daemon"
+            | "list-daemons"
+            | "caffeinate"
     )
 }
 
@@ -211,7 +224,10 @@ pub async fn execute_command(client: &mut CdpClient, req: &DaemonRequest) -> Res
     // so they can capture events that arrived between commands, and a
     // caffeinate ping leaves it as the next command would find it.
     // All other commands clear stale events to prevent memory buildup.
-    if !matches!(cmd, "console" | "network" | "sw-logs" | "caffeinate") {
+    if !matches!(
+        cmd,
+        "console" | "network" | "sw-logs" | "sw-network" | "caffeinate"
+    ) {
         client.clear_events();
     }
 
@@ -278,6 +294,21 @@ pub async fn execute_command(client: &mut CdpClient, req: &DaemonRequest) -> Res
                 let extension_id = args.get("extension_id").and_then(|v| v.as_str());
                 commands::sw_logs::collect_sw_logs(client, duration, extension_id, req.format())
                     .await
+            }
+            "sw-network" => {
+                let flag = |name: &str| args[name].as_bool().unwrap_or(false);
+                commands::sw_logs::collect_sw_network(
+                    client,
+                    args["duration"].as_u64().unwrap_or(3000),
+                    args["extension_id"].as_str(),
+                    &string_list(args.get("type")),
+                    commands::network::Headers {
+                        request: flag("request_headers"),
+                        response: flag("response_headers"),
+                    },
+                    req.format(),
+                )
+                .await
             }
             "list-daemons" => Ok(CommandResult::output(
                 "list-daemons is handled directly by the CLI, not the daemon.",
@@ -1825,6 +1856,67 @@ mod tests {
              this time)"
         );
         calls_made(client, browser).await;
+    }
+
+    /// Two workers can use the same request ID, so each one's requests are
+    /// put together from its own events, and say whose they are.
+    #[tokio::test]
+    async fn worker_requests_are_kept_apart() {
+        let attached = std::sync::atomic::AtomicUsize::new(0);
+        let (mut client, browser) = fake_browser(move |method, params| match method {
+            "Target.getTargets" => reply(json!({"targetInfos": [
+                {"targetId": "W1", "type": "service_worker", "url": "chrome-extension://one/sw.js"},
+                {"targetId": "W2", "type": "service_worker", "url": "chrome-extension://two/sw.js"},
+                {"targetId": "W3", "type": "service_worker", "url": "https://a.test/sw.js"},
+            ]})),
+            "Target.attachToTarget" => {
+                reply(json!({"sessionId": params["targetId"].as_str().unwrap().replace('W', "S-")}))
+            }
+            "Network.enable" => {
+                let n = 1 + attached.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let event = |method: &str, params: Value| {
+                    json!({"method": method, "sessionId": format!("S-{n}"), "params": params})
+                };
+                let request = json!({"url": format!("https://api.test/{n}"), "method": "GET"});
+                let mut answer = reply(json!({}));
+                answer.events = vec![
+                    event(
+                        "Network.requestWillBeSent",
+                        json!({"requestId": "7", "type": "Fetch", "request": request}),
+                    ),
+                    event(
+                        "Network.responseReceived",
+                        json!({"requestId": "7", "response": {"status": 200 + n}}),
+                    ),
+                ];
+                answer
+            }
+            _ => usual(method, params),
+        })
+        .await;
+        let mut watch = request("sw-network", json!({"duration": 50}));
+        let text = execute_command(&mut client, &watch).await.unwrap().output;
+        assert!(
+            text.contains("chrome-extension://one/sw.js\nSTATUS"),
+            "{text}"
+        );
+        watch.json_output = true;
+        watch.args["extension_id"] = json!("nobody");
+        let none = execute_command(&mut client, &watch).await.unwrap().output;
+        let none: Value = serde_json::from_str(&none).unwrap();
+        assert_eq!(none["requests"], json!([]));
+        assert_eq!(
+            none["warnings"],
+            json!(["No extension service workers found."])
+        );
+        calls_made(client, browser).await;
+
+        let made: Vec<_> = text.lines().filter(|l| l.contains("GET")).collect();
+        assert_eq!(made.len(), 2, "{text}");
+        for (line, n) in made.iter().zip(1..) {
+            assert!(line.starts_with(&format!("20{n} ")), "{line}");
+            assert!(line.ends_with(&format!("/{n}")), "{line}");
+        }
     }
 
     /// Two tabs, T1 with the daemon's session on it and T2.

@@ -619,6 +619,27 @@ pub enum Commands {
         extension_id: Option<String>,
     },
 
+    /// Collect network requests extension service workers make
+    #[command(name = "sw-network")]
+    SwNetwork {
+        /// Duration in milliseconds to collect requests (default: 3000)
+        #[arg(long, short, default_value_t = 3000)]
+        duration: u64,
+        /// Filter by extension ID. If omitted, collects from all extensions.
+        #[arg(long)]
+        extension_id: Option<String>,
+        /// Filter by resource type (e.g. fetch, script). Case-insensitive. Repeatable.
+        #[arg(long)]
+        r#type: Vec<String>,
+        /// Also show the headers each request was sent with (they can carry
+        /// credentials)
+        #[arg(long)]
+        request_headers: bool,
+        /// Also show each response's headers
+        #[arg(long)]
+        response_headers: bool,
+    },
+
     /// Run a local JavaScript file in the active page context
     ///
     /// `raw_args` is a clap "last" positional: it only takes effect after a
@@ -721,7 +742,10 @@ impl Cli {
     fn is_browser_level(&self) -> bool {
         matches!(
             self.command,
-            Commands::ListPages | Commands::NewPage { .. } | Commands::SwLogs { .. }
+            Commands::ListPages
+                | Commands::NewPage { .. }
+                | Commands::SwLogs { .. }
+                | Commands::SwNetwork { .. }
         )
     }
 
@@ -760,6 +784,7 @@ impl Cli {
             Commands::SetCookie { .. } => "set-cookie",
             Commands::DeleteCookie { .. } => "delete-cookie",
             Commands::SwLogs { .. } => "sw-logs",
+            Commands::SwNetwork { .. } => "sw-network",
             Commands::RunScript { .. } => "run-script",
             Commands::Adapter { .. } => "adapter",
             Commands::KillDaemon { .. } => "kill-daemon",
@@ -1954,6 +1979,22 @@ fn build_request(cli: &Cli) -> Result<DaemonRequest> {
             "sw-logs",
             json!({"duration": duration, "extension_id": extension_id}),
         ),
+        Commands::SwNetwork {
+            duration,
+            extension_id,
+            r#type,
+            request_headers,
+            response_headers,
+        } => (
+            "sw-network",
+            json!({
+                "duration": duration,
+                "extension_id": extension_id,
+                "type": r#type,
+                "request_headers": request_headers,
+                "response_headers": response_headers,
+            }),
+        ),
         Commands::RunScript {
             file_path,
             script_args,
@@ -2874,6 +2915,26 @@ async fn run_direct(cli: &Cli, ws_url: &str) -> Result<result::CommandResult> {
                     &mut client,
                     *duration,
                     extension_id.as_deref(),
+                    cli.output_format(),
+                )
+                .await
+            }
+            Commands::SwNetwork {
+                duration,
+                extension_id,
+                r#type,
+                request_headers,
+                response_headers,
+            } => {
+                commands::sw_logs::collect_sw_network(
+                    &mut client,
+                    *duration,
+                    extension_id.as_deref(),
+                    r#type,
+                    commands::network::Headers {
+                        request: *request_headers,
+                        response: *response_headers,
+                    },
                     cli.output_format(),
                 )
                 .await

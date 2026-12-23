@@ -53,7 +53,7 @@ pub async fn collect_network(
     format_network_output(&requests, format)
 }
 
-fn process_network_events(
+pub(super) fn process_network_events(
     events: &[serde_json::Value],
     type_filter: &[String],
     headers: Headers,
@@ -316,7 +316,7 @@ fn process_network_events(
     filtered
 }
 
-fn format_network_output(
+pub(super) fn format_network_output(
     requests: &[serde_json::Value],
     format: OutputFormat,
 ) -> Result<CommandResult> {
